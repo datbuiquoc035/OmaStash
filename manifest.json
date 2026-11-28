@@ -1,0 +1,46 @@
+{
+  "schemaVersion": 1,
+  "id": "io.github.datbuiquoc035.omastash",
+  "name": "OmaStash",
+  "version": "0.1.0",
+  "author": "datbuiquoc035",
+  "license": "MIT",
+  "description": "Cross-workspace drop shelf and smart clipboard studio for Omarchy: drag files across Hyprland workspaces, search clipboard history, and run local OCR, EXIF strip, QR, and secret redaction.",
+  "kinds": ["service", "overlay", "bar-widget"],
+  "keepLoaded": true,
+  "entryPoints": {
+    "service": "Service.qml",
+    "overlay": "Overlay.qml",
+    "barWidget": "BarWidget.qml"
+  },
+  "barWidget": {
+    "displayName": "OmaStash",
+    "description": "Drop files here to stash across workspaces, click to toggle the shelf, right-click for the studio.",
+    "category": "Productivity",
+    "aliases": ["stash", "shelf", "dropover", "clipboard"],
+    "allowMultiple": false,
+    "defaultSection": "right",
+    "defaults": {
+      "shelfEdge": "right",
+      "maxHistory": 200
+    },
+    "schema": [
+      {
+        "key": "shelfEdge",
+        "type": "string",
+        "label": "Shelf edge",
+        "description": "Which screen edge the floating drop shelf docks to (left or right).",
+        "defaultValue": "right"
+      },
+      {
+        "key": "maxHistory",
+        "type": "integer",
+        "label": "Clipboard history limit",
+        "min": 20,
+        "max": 500,
+        "step": 20,
+        "defaultValue": 200
+      }
+    ]
+  }
+}
