@@ -1,105 +1,81 @@
-<div align="center">
-
 # OmaStash
 
-**Cross-workspace Drop Shelf & Smart Clipboard Studio for [Omarchy](https://omarchy.org).**
+A cross-workspace drop shelf and clipboard studio for Omarchy 4. Stage files, images, and text on a screen-edge shelf while moving between Hyprland workspaces, browse clipboard history, and run local transforms without leaving the shell.
 
-Drag files, screenshots, and snippets across Hyprland workspaces, search your clipboard history, and run local zero-cloud transforms (OCR, EXIF strip, QR, secret redaction) — natively inside `omarchy-shell`.
+![OmaStash Studio](preview.png)
 
-[![Omarchy Quattro](https://img.shields.io/badge/Omarchy-4%20Quattro-7aa2f7?style=flat-square)](https://omarchy.org)
-[![License: MIT](https://img.shields.io/badge/License-MIT-9ece6a?style=flat-square)](LICENSE)
-
-</div>
-
----
-
-## Why OmaStash
-
-In a tiling window manager like Hyprland, dragging a file from a file manager on Workspace 1 into Slack, Discord, or a browser on Workspace 4 is awkward. Meanwhile, pasting screenshots or terminal snippets often leaks EXIF metadata, API keys, or requires opening another tool just to grab text from an image.
-
-**OmaStash** solves both in one native Quickshell plugin:
-
-1. **Floating Edge Drop Shelf (`Dropover` for Hyprland):** Drag files, images, URLs, or text onto the screen-edge shelf (or onto the bar icon), switch to any workspace, and drag individual items — or the entire **Drag All** bundle — straight into your target app.
-2. **Smart Clipboard Studio:** A fast, theme-synced fullscreen overlay with fuzzy filtering, category tabs (`Shelf`, `All`, `Images`, `Files`, `Text`, `Pinned`), image previews, clickable color swatches, and keyboard-first shortcuts.
-3. **Local, Offline Smart Transforms:**
-   - **OCR** — Extract text from any stashed or copied image (`tesseract`).
-   - **Strip EXIF / WebP** — Remove camera/GPS metadata and convert to compact WebP (`magick`).
-   - **Redact Secrets & PII** — One-click local redaction for `sk-...` API keys, GitHub tokens, AWS keys, JWTs, Bearer headers, emails, and RFC1918 private IPs.
-   - **QR Encode & Decode** — Turn any snippet/URL into a scannable QR PNG (`qrencode`) or decode a QR screenshot (`zbarimg`).
-   - **JSON Pretty-Print & Color Swatches** — Auto-detected inline formatting and click-to-copy hex swatches.
-
----
-
-## Follows Your Omarchy Theme
-
-OmaStash reads `qs.Commons` surface tokens (`Commons.Color.menu.*`, `Commons.Color.accent`, `Style.font.*`, `Style.cornerRadius`, `Style.gapsOut`) directly from the running shell. Switching themes via `omarchy theme set` updates the shelf, studio overlay, and bar widget immediately.
-
----
+- **Edge shelf**: drop files, images, URLs, or text onto the shelf or the bar icon, switch workspaces, and drag items back out individually or together as one `text/uri-list` bundle.
+- **Clipboard studio**: filter history across Shelf, All, Images, Files, Text, and Pinned tabs with image previews and clickable color swatches.
+- **Local transforms**: OCR, EXIF stripping and WebP conversion, secret and PII redaction, QR encoding and decoding, and JSON formatting.
+- **Follows your theme**: reads Omarchy's active menu palette, border style, spacing, and font tokens so `omarchy theme set` updates every surface immediately.
 
 ## Install
 
-Requires Omarchy 4 (Quattro / `omarchy-shell`) and `wl-clipboard` (`wl-copy` / `wl-paste`).
+Requires Omarchy 4 (Quattro / `omarchy-shell`) and `wl-clipboard`.
 
-```bash
+```sh
 omarchy plugin add https://github.com/datbuiquoc035/omastash.git --enable
 ```
 
-Optional CLI tools unlock extra transforms in the Studio action bar (missing tools gracefully disable only their button):
+Optional CLI packages enable extra buttons in the studio action bar (anything missing stays disabled):
 
-```bash
+```sh
 sudo pacman -S tesseract imagemagick qrencode zbar
 ```
 
-### Optional Hyprland Keybindings
-
-OmaStash never edits your Hyprland config automatically. To summon the Shelf or Studio from anywhere, add these lines to `~/.config/hypr/bindings.lua`:
+Optional Hyprland bindings in `~/.config/hypr/bindings.lua` (OmaStash never writes this file):
 
 ```lua
 o.bind("SUPER + SHIFT + S", "OmaStash Shelf", "omarchy-shell omastash toggleShelf")
 o.bind("SUPER + SHIFT + V", "OmaStash Studio", "omarchy-shell shell toggle io.github.datbuiquoc035.omastash")
 ```
 
-### Remove
+## The shelf
 
-```bash
-omarchy plugin remove io.github.datbuiquoc035.omastash
-```
+Left-click the OmaStash icon in the bar to open the floating shelf, or drag files straight onto the bar icon to stash them immediately. Right-click opens the studio, and middle-click stashes whatever is currently in your clipboard.
 
-Saved shelf/history items and cached transforms live in `~/.local/state/omastash/`; delete that folder if you want a complete wipe.
+The shelf stays anchored to the right or left edge across Hyprland workspace changes. Drag any row out into a browser, chat app, or file manager, or grab the **Drag all** bar at the top to drop every staged file at once. Hovering a row reveals quick copy and unshelf buttons, and the arrow button in the header flips the shelf between screen edges.
 
----
+## The studio
 
-## Usage & Controls
-
-### Bar Widget & Edge Shelf
-
-| Input | Action |
-|---|---|
-| **Left-click** bar icon | Toggle floating Edge Shelf |
-| **Right-click** bar icon | Toggle Smart Clipboard Studio overlay |
-| **Middle-click** bar icon | Stash current clipboard onto the Shelf |
-| **Drop** files / URLs / text on bar icon or Shelf | Immediately stage onto the Shelf |
-| **Drag** any item row (or **Drag all**) | Wayland `text/uri-list` / `text/plain` drag-out to any app across workspaces |
-
-### Studio Overlay Keymap
+The fullscreen studio opens centered over the active monitor. Start typing to filter across titles, text bodies, file paths, and MIME types; any color literals found in text appear as clickable hex chips above the preview.
 
 | Key | Action |
 |---|---|
-| Type anything | Filter across titles, text, paths, and MIME types |
 | `Tab` / `Shift+Tab` | Switch category (`Shelf`, `All`, `Images`, `Files`, `Text`, `Pinned`) |
-| `↑` / `↓` or `Ctrl+K` / `Ctrl+J` | Move selection |
+| `Up` / `Down` or `Ctrl+K` / `Ctrl+J` | Move selection |
 | `Enter` | Copy selected item and close |
-| `Shift+Enter` | Send selected item to the Shelf |
-| `Ctrl+1`–`Ctrl+9` | Quick-copy item 1–9 and close |
-| `Ctrl+S` | Toggle Shelf state on selected item |
-| `Ctrl+P` | Pin / unpin selected item |
-| `Ctrl+R` | Redact secrets & PII in selected text and copy |
-| `Del` or `Ctrl+D` | Remove selected item |
-| `Esc` | Clear active filter, or close Studio |
+| `Shift+Enter` | Send selected item to the shelf |
+| `Ctrl+1` to `Ctrl+9` | Copy item 1 through 9 and close |
+| `Ctrl+S` | Add or remove selected item from the shelf |
+| `Ctrl+P` | Pin or unpin selected item |
+| `Ctrl+R` | Redact secrets and PII in selected text and copy |
+| `Delete` or `Ctrl+D` | Delete selected item |
+| `Escape` | Clear filter, or close the studio |
 
-### Shell IPC
+## Transforms
 
-```bash
+Every transform runs locally on the selected item and stashes its output onto the shelf:
+
+- **OCR** (`tesseract`): extracts text from an image and copies it to the clipboard.
+- **Strip EXIF / WebP** (`magick`): strips image metadata, applies orientation, and saves a WebP copy under `~/.local/state/omastash/transforms/`.
+- **Redact Secrets**: runs in QML JS (`lib/Transforms.js`) to mask AWS keys (`AKIA...`/`ASIA...`), GitHub tokens, `sk-...` API keys, JWTs, `Bearer`/`Basic` auth headers, email addresses, and RFC1918 private IPs, then copies the masked text.
+- **Make QR / Decode QR** (`qrencode` / `zbarimg`): turns text into a stashed QR PNG or reads the payload out of a QR screenshot.
+- **Pretty JSON**: formats valid JSON objects or arrays with 2-space indentation.
+
+## What it runs
+
+OmaStash runs inside `omarchy-shell` with your user account and makes no network requests.
+
+- Clipboard capture uses `wl-paste --watch` under `setpriv --pdeathsig TERM` in `scripts/clipboard-watch.sh`, so watchers exit when the shell stops.
+- Copies marked with `CLIPBOARD_STATE=sensitive` or the `x-kde-passwordManagerHint` MIME type are ignored.
+- Text, URIs, and QR payloads pass to `scripts/transform.sh` as base64 on stdin (`--b64`), never in process arguments (`argv`).
+- Displayed text is stripped of Unicode bidirectional overrides (`U+200E` to `U+2069`) and control characters in `lib/Sanitize.js` and rendered with `Text.PlainText`.
+- Persistent shelf state and cached images live under `~/.local/state/omastash/`.
+
+## IPC
+
+```sh
 omarchy-shell omastash toggleShelf
 omarchy-shell omastash openStudio
 omarchy-shell omastash stashClipboard
@@ -107,52 +83,33 @@ omarchy-shell omastash clearShelf
 omarchy-shell omastash status
 ```
 
----
+## Remove
 
-## Security & Privacy
-
-Omarchy plugins run inside `omarchy-shell` with your user permissions, so OmaStash keeps its footprint small and transparent:
-
-* **100% Local & Offline:** Zero network calls, zero telemetry, zero cloud APIs.
-* **Sensitive Clipboard Protection:** `scripts/clipboard-watch.sh` skips any copy flagged with `CLIPBOARD_STATE=sensitive` or `x-kde-passwordManagerHint`.
-* **No Secrets in `argv`:** Clipboard text, URIs, and QR payloads travel over base64-encoded stdin (`scripts/transform.sh --b64`), never command-line arguments visible in `ps`.
-* **UI Text Sanitization:** `lib/Sanitize.js` strips Unicode bidirectional override characters (`U+200E`–`U+2069`) and control codes before rendering in `Text.PlainText` sinks.
-* **Clean Process Lifecycle:** `wl-paste --watch` workers run under `setpriv --pdeathsig TERM` with `trap` cleanup and `timeout` bounds so no orphan processes remain when disabled.
-
----
-
-## Architecture & Testing
-
-```text
-omastash/
-├── manifest.json              # Omarchy schemaVersion 1 (service + overlay + bar-widget)
-├── Service.qml                # State persistence, clipboard watch, IPC, ShelfWindow host
-├── Overlay.qml                # Fullscreen Smart Clipboard Studio overlay
-├── BarWidget.qml              # Bar icon, count badge, and direct drop target
-├── ui/
-│   ├── ShelfWindow.qml        # Floating edge Dropover shelf (DropArea + Drag.Automatic)
-│   ├── ItemCard.qml           # Unified draggable item card
-│   └── ActionBar.qml          # Context-aware local transform buttons
-├── lib/
-│   ├── Sanitize.js            # Bidi/control-char stripping, file:// URI helpers, formatting
-│   ├── Transforms.js          # Secret/PII redaction, color extraction, JSON formatter
-│   └── Store.js               # Pure JS state store, deduplication, filtering, serialization
-├── scripts/
-│   ├── clipboard-watch.sh     # Event-driven wl-paste --watch & sensitive-data filter
-│   └── transform.sh           # Audited local wrapper for OCR, EXIF strip, QR, wl-copy
-└── tests/
-    └── run.sh                 # Manifest validation, JS unit tests, and transform E2E tests
+```sh
+omarchy plugin remove io.github.datbuiquoc035.omastash
 ```
 
-Run the automated test suite locally:
+To delete saved history and cached images as well:
 
-```bash
+```sh
+rm -rf ~/.local/state/omastash
+```
+
+## Tests
+
+```sh
 ./tests/run.sh
 ```
 
-### Before Submitting to the Omarchy Marketplace
+Runs `omarchy plugin validate`, checks script permissions and `bash -n` syntax, executes Node unit tests for `lib/Sanitize.js`, `lib/Transforms.js`, and `lib/Store.js`, and tests `scripts/clipboard-watch.sh` and `scripts/transform.sh` end to end in a temporary state directory.
 
-To add a visual preview for `plugins.omarchy.org` (recommended for Top 100 selection):
-1. Enable locally: `omarchy plugin add /home/qdot/Work/omastash --enable`
-2. Capture a `16:10` screenshot showing the Edge Shelf + Studio Overlay together and save it as `preview.png` in the repo root.
-3. Add a multi-theme collage in `assets/` to showcase automatic Omarchy theme tracking.
+## Credits
+
+- [Dropover](https://dropoverapp.com/) for the floating drag-and-drop shelf idea.
+- [Omarchy](https://omarchy.org) (`omarchy-shell` and the built-in `omarchy.clipboard` plugin) for the Quattro plugin architecture, theme tokens, and sensitive-clipboard filter pattern.
+- [Downloads](https://github.com/KirklandGee/omarchy-downloads) by Kirkland Gee for the Quickshell `Drag.Automatic` (`text/uri-list`) drag-out pattern.
+- **Ledge** (`bylund.ledge`) for pioneering the bar drop-zone idea in the Omarchy plugin catalog.
+
+## License
+
+[MIT](LICENSE)
