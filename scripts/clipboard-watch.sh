@@ -1,0 +1,152 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+export PATH="/usr/bin:/usr/local/bin:/usr/share/omarchy/bin:$PATH"
+
+STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/omastash"
+IMAGE_DIR="$STATE_DIR/images"
+mkdir -p "$IMAGE_DIR"
+
+MAX_BYTES=$((20 * 1024 * 1024))
+tmp_file=""
+
+cleanup() {
+  if [[ -n "${tmp_file:-}" && -e "$tmp_file" ]]; then
+    rm -f -- "$tmp_file"
+  fi
+}
+trap cleanup EXIT
+
+is_sensitive() {
+  if [[ "${CLIPBOARD_STATE:-}" == "sensitive" ]]; then
+    return 0
+  fi
+  local types
+  types=$(timeout 2s wl-paste --list-types 2>/dev/null || true)
+  if grep -qx 'x-kde-passwordManagerHint' <<<"$types"; then
+    return 0
+  fi
+  return 1
+}
+
+read_bounded() {
+  tmp_file=$(mktemp --tmpdir="$STATE_DIR" clip.XXXXXX)
+  timeout 2s "$@" | head -c "$MAX_BYTES" >"$tmp_file" || true
+  [[ -s "$tmp_file" ]]
+}
+
+emit_image() {
+  local mime="$1"
+  shift
+  is_sensitive && exit 0
+  read_bounded "$@" || exit 0
+
+  local ext="${mime#image/}"
+  ext="${ext%%;*}"
+  [[ "$ext" == "jpeg" ]] && ext="jpg"
+  [[ "$ext" == "svg+xml" ]] && ext="svg"
+  [[ -z "$ext" ]] && ext="png"
+
+  local hash size dest
+  hash=$(sha256sum "$tmp_file" | awk '{print $1}')
+  size=$(stat -c '%s' "$tmp_file")
+  dest="$IMAGE_DIR/$hash.$ext"
+  if [[ -e "$dest" ]]; then
+    rm -f -- "$tmp_file"
+  else
+    mv -f -- "$tmp_file" "$dest"
+  fi
+  tmp_file=""
+
+  jq -cn --arg mime "$mime" --arg path "$dest" --argjson size "$size" \
+    '{type:"image", mime:$mime, path:$path, size:$size}'
+}
+
+emit_text() {
+  is_sensitive && exit 0
+  read_bounded "$@" || exit 0
+
+  python3 -c '
+import json, sys
+raw = sys.stdin.buffer.read()
+if not raw.strip():
+    sys.exit(0)
+text = raw.decode("utf-8", errors="replace")
+print(json.dumps({"type": "text", "text": text}, ensure_ascii=False))
+' <"$tmp_file"
+}
+
+emit_uris() {
+  is_sensitive && exit 0
+  read_bounded "$@" || exit 0
+
+  python3 -c '
+import json, os, sys, urllib.parse
+raw = sys.stdin.buffer.read().decode("utf-8", errors="replace")
+paths = []
+for line in raw.splitlines():
+    s = line.strip()
+    if not s or s.startswith("#"):
+        continue
+    if s.startswith("file://"):
+        parsed = urllib.parse.urlparse(s)
+        path = urllib.parse.unquote(parsed.path)
+        if path and os.path.exists(path):
+            paths.append(path)
+if paths:
+    print(json.dumps({"type": "files", "paths": paths}, ensure_ascii=False))
+' <"$tmp_file"
+}
+
+snapshot() {
+  is_sensitive && exit 0
+  local types
+  types=$(timeout 2s wl-paste --list-types 2>/dev/null || true)
+  [[ -n "$types" ]] || exit 0
+
+  if grep -qx 'text/uri-list' <<<"$types"; then
+    emit_uris wl-paste --type text/uri-list
+    exit 0
+  fi
+
+  local mime
+  for mime in image/png image/jpeg image/webp image/gif image/bmp image/tiff; do
+    if grep -qx "$mime" <<<"$types"; then
+      emit_image "$mime" wl-paste --type "$mime"
+      exit 0
+    fi
+  done
+
+  if grep -q '^text/' <<<"$types" || grep -qx 'UTF8_STRING' <<<"$types" || grep -qx 'STRING' <<<"$types"; then
+    emit_text wl-paste --type text --no-newline
+  fi
+}
+
+watch_loop() {
+  local self
+  self="$(readlink -f "$0")"
+  local pids=()
+
+  trap 'for p in "${pids[@]:-}"; do kill "$p" 2>/dev/null || true; done; wait 2>/dev/null || true' EXIT INT TERM
+
+  setpriv --pdeathsig TERM wl-paste --type text --watch "$self" emit-text &
+  pids+=("$!")
+  setpriv --pdeathsig TERM wl-paste --type image/png --watch "$self" emit-image image/png &
+  pids+=("$!")
+  setpriv --pdeathsig TERM wl-paste --type text/uri-list --watch "$self" emit-uris &
+  pids+=("$!")
+
+  wait
+}
+
+case "${1:-snapshot}" in
+  snapshot) snapshot ;;
+  emit-text) emit_text cat ;;
+  emit-image) emit_image "${2:-image/png}" cat ;;
+  emit-uris) emit_uris cat ;;
+  watch) watch_loop ;;
+  *)
+    echo "usage: $0 {snapshot|emit-text|emit-image <mime>|emit-uris|watch}" >&2
+    exit 2
+    ;;
+esac
