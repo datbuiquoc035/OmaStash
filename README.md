@@ -11,10 +11,10 @@ A cross-workspace drop shelf and clipboard studio for Omarchy 4. Stage files, im
 
 ## Install
 
-Requires Omarchy 4 (Quattro / `omarchy-shell`) and `wl-clipboard`.
+Requires Omarchy 4 (Quattro / `omarchy-shell`), `wl-clipboard`, `jq`, `python3`, `file`, and `xdg-utils` (`xdg-open`).
 
 ```sh
-omarchy plugin add https://github.com/datbuiquoc035/omastash.git --enable
+omarchy plugin add https://github.com/datbuiquoc035/OmaStash.git --enable
 ```
 
 Optional CLI packages enable extra buttons in the studio action bar (anything missing stays disabled):
