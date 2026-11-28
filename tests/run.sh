@@ -1,0 +1,190 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/omastash-test.XXXXXX")"
+trap 'rm -rf -- "$TMP_DIR"' EXIT
+
+export XDG_STATE_HOME="$TMP_DIR/state"
+mkdir -p "$XDG_STATE_HOME"
+
+pass() { printf 'PASS: %s\n' "$1"; }
+fail() { printf 'FAIL: %s\n' "$1" >&2; exit 1; }
+
+echo "==> 1. Omarchy plugin validation & repository hygiene"
+omarchy plugin validate "$ROOT_DIR" || fail "omarchy plugin validate failed"
+pass "omarchy plugin validate"
+
+symlinks=$(find "$ROOT_DIR" -name .git -prune -o -type l -print)
+[[ -z "$symlinks" ]] || fail "unexpected symlinks: $symlinks"
+pass "no symlinks outside .git"
+
+for sh_file in "$ROOT_DIR"/scripts/*.sh "$ROOT_DIR"/tests/run.sh; do
+  [[ -x "$sh_file" ]] || fail "script not executable: $sh_file"
+  bash -n "$sh_file" || fail "bash syntax error in $sh_file"
+done
+pass "shell script permissions and bash -n syntax"
+
+echo "==> 2. Pure JS unit tests (Sanitize, Transforms, Store)"
+node - "$ROOT_DIR" <<'EOF'
+const assert = require("assert");
+const fs = require("fs");
+const path = require("path");
+const vm = require("vm");
+
+const rootDir = process.argv[2];
+
+function loadQmlModule(relPath, cache = {}) {
+  const fullPath = path.resolve(rootDir, relPath);
+  if (cache[fullPath]) return cache[fullPath];
+
+  let src = fs.readFileSync(fullPath, "utf8");
+  const imports = {};
+  src = src.replace(/^\.pragma\s+library\s*\n/, "");
+  src = src.replace(/^\.import\s+"([^"]+)"\s+as\s+(\w+)\s*\n/gm, (_, dep, alias) => {
+    const depRel = path.relative(rootDir, path.resolve(path.dirname(fullPath), dep));
+    imports[alias] = loadQmlModule(depRel, cache);
+    return "";
+  });
+
+  // Expose top-level function declarations on exports object.
+  const fnNames = [...src.matchAll(/^function\s+(\w+)\s*\(/gm)].map((m) => m[1]);
+  const wrapped = `${src}\n;({ ${fnNames.join(", ")} })`;
+  const context = vm.createContext({ ...imports, Date, Math, JSON, Number, String, Array, Object, RegExp, encodeURIComponent, decodeURIComponent, isFinite, isNaN });
+  const exportsObj = vm.runInContext(wrapped, context, { filename: fullPath });
+  cache[fullPath] = exportsObj;
+  return exportsObj;
+}
+
+const Sanitize = loadQmlModule("lib/Sanitize.js");
+const Transforms = loadQmlModule("lib/Transforms.js");
+const Store = loadQmlModule("lib/Store.js");
+
+// Sanitize tests
+const dirty = "hello\u202Eevil\u2066world\x00\x07\nnext";
+assert.strictEqual(Sanitize.plainText(dirty, 0), "helloevilworld\nnext");
+assert.strictEqual(Sanitize.oneLine("  a\n\tb   c  ", 0), "a b c");
+assert.strictEqual(Sanitize.oneLine("abcdef", 4), "abc…");
+
+const spacedPath = "/home/user/My Docs/photo #1%.png";
+const uri = Sanitize.fileUri(spacedPath);
+assert.strictEqual(uri, "file:///home/user/My%20Docs/photo%20%231%25.png");
+assert.strictEqual(Sanitize.uriToPath(uri), spacedPath);
+assert.strictEqual(Sanitize.uriToPath("file://localhost/tmp/test.txt"), "/tmp/test.txt");
+assert.strictEqual(Sanitize.uriToPath("https://example.com"), "");
+
+function assertEq(actual, expected, msg) {
+  assert.strictEqual(JSON.stringify(actual), JSON.stringify(expected), msg);
+}
+
+const parsedUris = Sanitize.parseUriList("# comment\nfile:///tmp/a%20b.txt\n\nfile:///tmp/a%20b.txt\nfile:///tmp/c.png\n");
+assertEq(parsedUris, ["/tmp/a b.txt", "/tmp/c.png"]);
+assert.strictEqual(Sanitize.formatBytes(1536), "1.5 KB");
+assert.strictEqual(Sanitize.relativeAge(100000 - 45000, 100000), "45s");
+
+// Transforms tests
+const secretSample = [
+  "OPENAI=sk-proj-abcdefghijklmnopqrstuvwxyz123456",
+  "GH=ghp_1234567890abcdefghijklmnop",
+  "AWS=AKIAIOSFODNN7EXAMPLE",
+  "AUTH=Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3OCJ9.signature12345",
+  "MAIL=alice@example.org",
+  "IP=192.168.1.42"
+].join("\n");
+const redacted = Transforms.redactSecrets(secretSample);
+assert.ok(redacted.count >= 6, "expected >=6 redactions, got " + redacted.count);
+assert.ok(!redacted.text.includes("sk-proj-"));
+assert.ok(!redacted.text.includes("ghp_"));
+assert.ok(!redacted.text.includes("AKIAIOSFODNN7EXAMPLE"));
+assert.ok(!redacted.text.includes("alice@example.org"));
+assert.ok(!redacted.text.includes("192.168.1.42"));
+assert.ok(redacted.text.includes("[REDACTED_API_KEY]"));
+assert.ok(redacted.text.includes("[REDACTED_EMAIL]"));
+
+assertEq(Transforms.extractColors("bg #7aa2f7 border rgba(255, 0, 128, 0.5) #7aa2f7"), ["#7AA2F7", "rgba(255, 0, 128, 0.5)"]);
+assert.strictEqual(Transforms.classifyText("https://omarchy.org/plugins"), "url");
+assert.strictEqual(Transforms.classifyText("#7AA2F7"), "color");
+assert.strictEqual(Transforms.classifyText('{"a":1}'), "json");
+assert.strictEqual(Transforms.formatJson('{"a":1}').text, '{\n  "a": 1\n}');
+
+// Store tests
+let list = [];
+list = Store.upsertItem(list, Store.makeTextItem("hello world", { nowMs: 1000 }), 50);
+list = Store.upsertItem(list, Store.makeFileItem("/tmp/demo.png", { mime: "image/png", size: 2048, stashed: true, nowMs: 2000 }), 50);
+list = Store.upsertItem(list, Store.makeFileItem("/tmp/notes.md", { size: 512, stashed: true, source: "drop", nowMs: 3000 }), 50);
+assert.strictEqual(list.length, 3);
+
+// Deduplicate keeps pinned/stashed and bumps to top
+list = Store.toggleFlag(list, list[2].id, "pinned");
+list = Store.upsertItem(list, Store.makeTextItem("hello world", { nowMs: 4000 }), 50);
+assert.strictEqual(list.length, 3);
+assert.strictEqual(list[0].text, "hello world");
+assert.strictEqual(list[0].pinned, true);
+
+assert.strictEqual(Store.filterItems(list, "shelf", "").length, 2);
+assert.strictEqual(Store.filterItems(list, "images", "").length, 1);
+assert.strictEqual(Store.filterItems(list, "all", "notes").length, 1);
+
+const serialized = Store.serializeState(list, "left", 50);
+const restored = Store.parseState(serialized);
+assert.strictEqual(restored.shelfEdge, "left");
+assert.strictEqual(restored.items.length, 3);
+
+const clearedShelf = Store.clearShelf(list);
+assert.strictEqual(Store.filterItems(clearedShelf, "shelf", "").length, 0);
+console.log("JS unit assertions passed.");
+EOF
+pass "JS unit tests"
+
+echo "==> 3. Shell helper & transform pipeline E2E tests"
+CAPS=$("$ROOT_DIR/scripts/transform.sh" caps)
+node -e 'const c=JSON.parse(process.argv[1]); if (typeof c.tesseract!=="boolean" || typeof c.magick!=="boolean") process.exit(1)' "$CAPS"
+pass "transform.sh caps"
+
+# Sensitive clipboard protection
+SENSITIVE_OUT=$(printf 'super-secret-password' | CLIPBOARD_STATE=sensitive "$ROOT_DIR/scripts/clipboard-watch.sh" emit-text)
+[[ -z "$SENSITIVE_OUT" ]] || fail "clipboard-watch.sh leaked sensitive clipboard data"
+pass "clipboard-watch.sh skips CLIPBOARD_STATE=sensitive"
+
+# stat-files --b64
+STAT_B64=$(printf '%s\n%s\n' "$ROOT_DIR/manifest.json" "$ROOT_DIR/scripts" | base64 -w0)
+STAT_JSON=$(printf '%s\n' "$STAT_B64" | "$ROOT_DIR/scripts/transform.sh" stat-files --b64)
+node -e '
+  const arr = JSON.parse(process.argv[1]);
+  if (arr.length !== 2 || !arr[0].exists || arr[0].isDir || !arr[1].isDir) process.exit(1);
+' "$STAT_JSON"
+pass "transform.sh stat-files --b64"
+
+# QR encode -> decode round-trip
+if command -v qrencode >/dev/null 2>&1 && command -v zbarimg >/dev/null 2>&1; then
+  QR_PAYLOAD="https://omarchy.org/omastash?test=1"
+  QR_B64=$(printf '%s' "$QR_PAYLOAD" | base64 -w0)
+  QR_JSON=$(printf '%s\n' "$QR_B64" | "$ROOT_DIR/scripts/transform.sh" qr-encode --b64)
+  QR_PATH=$(jq -r '.path' <<<"$QR_JSON")
+  [[ -f "$QR_PATH" ]] || fail "QR PNG missing"
+  DECODED=$("$ROOT_DIR/scripts/transform.sh" qr-decode "$QR_PATH")
+  [[ "$DECODED" == "$QR_PAYLOAD" ]] || fail "QR round-trip mismatch: got '$DECODED'"
+  pass "transform.sh qr-encode + qr-decode round-trip"
+fi
+
+# Image EXIF strip / WebP optimize + OCR
+if command -v magick >/dev/null 2>&1; then
+  SAMPLE_PNG="$TMP_DIR/sample.png"
+  magick -size 420x120 xc:white -fill black -pointsize 42 -gravity center -annotate 0 "OMASTASH" \
+    -set comment "SecretCameraGPS" "$SAMPLE_PNG"
+  OPT_JSON=$("$ROOT_DIR/scripts/transform.sh" optimize "$SAMPLE_PNG")
+  OPT_PATH=$(jq -r '.path' <<<"$OPT_JSON")
+  [[ -f "$OPT_PATH" && "$OPT_PATH" == *.webp ]] || fail "optimize did not create .webp"
+  if magick identify -verbose "$OPT_PATH" | grep -q "SecretCameraGPS"; then
+    fail "optimize failed to strip metadata"
+  fi
+  pass "transform.sh optimize (EXIF/metadata strip + WebP)"
+
+  if command -v tesseract >/dev/null 2>&1; then
+    OCR_OUT=$("$ROOT_DIR/scripts/transform.sh" ocr "$SAMPLE_PNG")
+    grep -qi "OMASTASH" <<<"$OCR_OUT" || fail "OCR output did not contain OMASTASH: $OCR_OUT"
+    pass "transform.sh ocr"
+  fi
+fi
+
+echo "ALL TESTS PASSED."
