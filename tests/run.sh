@@ -187,4 +187,67 @@ if command -v magick >/dev/null 2>&1; then
   fi
 fi
 
+echo "==> 4. Private permissions, symlink safety & cache GC tests"
+SEC_STATE="$TMP_DIR/sec_state"
+mkdir -p "$SEC_STATE/omastash/images" "$SEC_STATE/omastash/transforms"
+chmod 0755 "$SEC_STATE/omastash" "$SEC_STATE/omastash/images" "$SEC_STATE/omastash/transforms"
+
+REF_IMG="$SEC_STATE/omastash/images/ref.png"
+ORPHAN_IMG="$SEC_STATE/omastash/images/orphan.png"
+BIG_TRANS="$SEC_STATE/omastash/transforms/big.webp"
+EXT_USER_FILE="$TMP_DIR/user-photo.png"
+printf 'refdata' >"$REF_IMG"
+printf 'orphandata' >"$ORPHAN_IMG"
+printf '012345678901234567890123456789' >"$BIG_TRANS"
+printf 'keepme' >"$EXT_USER_FILE"
+chmod 0644 "$REF_IMG" "$ORPHAN_IMG" "$BIG_TRANS"
+
+STATE_JSON_B64=$(node -e '
+  const payload = {
+    version: 1,
+    shelfEdge: "right",
+    items: [
+      { id: "1", kind: "image", path: process.argv[1], mime: "image/png", size: 7, pinned: true, stashed: true },
+      { id: "2", kind: "image", path: process.argv[2], mime: "image/webp", size: 30, pinned: false, stashed: false },
+      { id: "3", kind: "file", path: process.argv[3], mime: "image/png", size: 6, pinned: false, stashed: true }
+    ]
+  };
+  process.stdout.write(Buffer.from(JSON.stringify(payload)).toString("base64"));
+' "$REF_IMG" "$BIG_TRANS" "$EXT_USER_FILE")
+
+printf '%s\n' "$STATE_JSON_B64" | XDG_STATE_HOME="$SEC_STATE" "$ROOT_DIR/scripts/transform.sh" save-state --b64
+[[ "$(stat -c '%a' "$SEC_STATE/omastash")" == "700" ]] || fail "state dir not migrated to 700"
+[[ "$(stat -c '%a' "$SEC_STATE/omastash/images")" == "700" ]] || fail "images dir not migrated to 700"
+[[ "$(stat -c '%a' "$SEC_STATE/omastash/transforms")" == "700" ]] || fail "transforms dir not migrated to 700"
+[[ "$(stat -c '%a' "$SEC_STATE/omastash/state.json")" == "600" ]] || fail "state.json not 600"
+[[ "$(stat -c '%a' "$REF_IMG")" == "600" ]] || fail "cached image not migrated to 600"
+pass "private 0700/0600 migration & save-state"
+
+# Orphan sweep & external user file preservation
+GC_OUT=$(XDG_STATE_HOME="$SEC_STATE" "$ROOT_DIR/scripts/transform.sh" gc)
+[[ ! -e "$ORPHAN_IMG" ]] || fail "orphan image was not deleted by gc"
+[[ -f "$REF_IMG" && -f "$BIG_TRANS" ]] || fail "referenced cache files were deleted prematurely"
+[[ -f "$EXT_USER_FILE" ]] || fail "external user file must never be deleted by gc"
+pass "reference-aware orphan GC"
+
+# Aggregate byte budget enforcement (evicts unpinned BIG_TRANS, keeps pinned REF_IMG)
+GC_BUDGET_OUT=$(XDG_STATE_HOME="$SEC_STATE" OMASTASH_MAX_CACHE_BYTES=15 "$ROOT_DIR/scripts/transform.sh" gc)
+[[ ! -e "$BIG_TRANS" ]] || fail "over-budget unpinned transform file was not evicted"
+[[ -f "$REF_IMG" ]] || fail "pinned image under budget was evicted"
+node -e '
+  const fs = require("fs");
+  const st = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
+  if (st.items.some(it => it.path === process.argv[2])) process.exit(1);
+' "$SEC_STATE/omastash/state.json" "$BIG_TRANS" || fail "evicted cache path not pruned from state.json"
+pass "bounded cache budget eviction & state.json sync"
+
+# Symlink rejection
+SYM_STATE="$TMP_DIR/sym_state"
+mkdir -p "$SYM_STATE/omastash"
+ln -s "$EXT_USER_FILE" "$SYM_STATE/omastash/state.json"
+if XDG_STATE_HOME="$SYM_STATE" "$ROOT_DIR/scripts/transform.sh" gc >/dev/null 2>&1; then
+  fail "symlink state.json was not rejected"
+fi
+pass "symlink state.json rejected"
+
 echo "ALL TESTS PASSED."

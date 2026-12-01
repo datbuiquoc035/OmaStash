@@ -1,11 +1,14 @@
 #!/usr/bin/env bash
 set -euo pipefail
+umask 077
 
 export PATH="/usr/bin:/usr/local/bin:/usr/share/omarchy/bin:$PATH"
 
-STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/omastash"
-IMAGE_DIR="$STATE_DIR/images"
-mkdir -p "$IMAGE_DIR"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=state-lib.sh
+source "$SCRIPT_DIR/state-lib.sh"
+
+ensure_private_state_tree
 
 MAX_BYTES=$((20 * 1024 * 1024))
 tmp_file=""
@@ -30,7 +33,9 @@ is_sensitive() {
 }
 
 read_bounded() {
+  require_private_dir "$STATE_DIR"
   tmp_file=$(mktemp --tmpdir="$STATE_DIR" clip.XXXXXX)
+  chmod 0600 "$tmp_file"
   timeout 2s "$@" | head -c "$MAX_BYTES" >"$tmp_file" || true
   [[ -s "$tmp_file" ]]
 }
@@ -40,6 +45,7 @@ emit_image() {
   shift
   is_sensitive && exit 0
   read_bounded "$@" || exit 0
+  require_private_dir "$IMAGE_DIR"
 
   local ext="${mime#image/}"
   ext="${ext%%;*}"
@@ -51,10 +57,15 @@ emit_image() {
   hash=$(sha256sum "$tmp_file" | awk '{print $1}')
   size=$(stat -c '%s' "$tmp_file")
   dest="$IMAGE_DIR/$hash.$ext"
+  if [[ -L "$dest" ]]; then
+    rm -f -- "$dest"
+  fi
   if [[ -e "$dest" ]]; then
+    require_private_file "$dest"
     rm -f -- "$tmp_file"
   else
     mv -f -- "$tmp_file" "$dest"
+    chmod 0600 "$dest"
   fi
   tmp_file=""
 

@@ -1,11 +1,14 @@
 #!/usr/bin/env bash
 set -euo pipefail
+umask 077
 
 export PATH="/usr/bin:/usr/local/bin:/usr/share/omarchy/bin:$PATH"
 
-STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/omastash"
-TRANSFORM_DIR="$STATE_DIR/transforms"
-mkdir -p "$TRANSFORM_DIR"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=state-lib.sh
+source "$SCRIPT_DIR/state-lib.sh"
+
+ensure_private_state_tree
 
 has_cmd() {
   command -v "$1" >/dev/null 2>&1 && echo "true" || echo "false"
@@ -39,8 +42,9 @@ cmd_optimize() {
   local path="${1:-}"
   require_file "$path"
   command -v magick >/dev/null 2>&1 || { echo "imagemagick (magick) not installed" >&2; exit 1; }
+  require_private_dir "$TRANSFORM_DIR"
 
-  local before_bytes stem hash out after_bytes
+  local before_bytes stem hash out tmp_out after_bytes
   before_bytes=$(stat -c '%s' "$path")
   stem=$(basename "$path")
   stem="${stem%.*}"
@@ -48,8 +52,15 @@ cmd_optimize() {
   [[ -n "$stem" ]] || stem="image"
   hash=$(sha256sum "$path" | awk '{print substr($1, 1, 12)}')
   out="$TRANSFORM_DIR/${stem}-clean-${hash}.webp"
+  tmp_out=$(mktemp --tmpdir="$TRANSFORM_DIR" opt.XXXXXX.webp)
+  chmod 0600 "$tmp_out"
 
-  timeout 30s magick "$path" -auto-orient -strip -quality 88 "$out"
+  if ! timeout 30s magick "$path" -auto-orient -strip -quality 88 "$tmp_out"; then
+    rm -f -- "$tmp_out"
+    exit 1
+  fi
+  chmod 0600 "$tmp_out"
+  mv -f -- "$tmp_out" "$out"
   after_bytes=$(stat -c '%s' "$out")
 
   jq -cn --arg path "$out" --arg mime "image/webp" \
@@ -69,12 +80,21 @@ read_payload() {
 
 cmd_qr_encode() {
   command -v qrencode >/dev/null 2>&1 || { echo "qrencode not installed" >&2; exit 1; }
-  local payload hash out size
+  require_private_dir "$TRANSFORM_DIR"
+  local payload hash out tmp_out size
   payload=$(read_payload "${1:-}" | head -c 4096)
   [[ -n "$payload" ]] || { echo "empty QR payload" >&2; exit 1; }
   hash=$(printf '%s' "$payload" | sha256sum | awk '{print substr($1, 1, 12)}')
   out="$TRANSFORM_DIR/qr-${hash}.png"
-  printf '%s' "$payload" | timeout 15s qrencode -s 8 -m 2 -o "$out"
+  tmp_out=$(mktemp --tmpdir="$TRANSFORM_DIR" qr.XXXXXX.png)
+  chmod 0600 "$tmp_out"
+
+  if ! printf '%s' "$payload" | timeout 15s qrencode -s 8 -m 2 -o "$tmp_out"; then
+    rm -f -- "$tmp_out"
+    exit 1
+  fi
+  chmod 0600 "$tmp_out"
+  mv -f -- "$tmp_out" "$out"
   size=$(stat -c '%s' "$out")
 
   jq -cn --arg path "$out" --arg mime "image/png" --argjson size "$size" \
@@ -126,6 +146,133 @@ print(json.dumps(out))
 '
 }
 
+cmd_save_state() {
+  require_private_dir "$STATE_DIR"
+  require_private_file "$STATE_FILE"
+  local tmp_state
+  tmp_state=$(mktemp --tmpdir="$STATE_DIR" state.XXXXXX.json)
+  chmod 0600 "$tmp_state"
+  if ! read_payload "${1:-}" >"$tmp_state"; then
+    rm -f -- "$tmp_state"
+    exit 1
+  fi
+  chmod 0600 "$tmp_state"
+  mv -f -- "$tmp_state" "$STATE_FILE"
+}
+
+cmd_gc() {
+  ensure_private_state_tree
+  python3 - "$STATE_FILE" "$IMAGE_DIR" "$TRANSFORM_DIR" "$MAX_CACHE_BYTES" "$MAX_CACHE_FILES" <<'PY'
+import json
+import os
+import sys
+
+state_file, image_dir, transform_dir, max_bytes_s, max_files_s = sys.argv[1:6]
+max_bytes = max(0, int(max_bytes_s))
+max_files = max(0, int(max_files_s))
+uid = os.getuid()
+
+referenced = set()
+pinned_paths = set()
+items = []
+state_obj = None
+
+if os.path.isfile(state_file) and not os.path.islink(state_file):
+    try:
+        with open(state_file, "r", encoding="utf-8") as f:
+            state_obj = json.load(f)
+        raw_items = state_obj if isinstance(state_obj, list) else state_obj.get("items", [])
+        if isinstance(raw_items, list):
+            items = raw_items
+            for it in items:
+                if isinstance(it, dict) and it.get("path"):
+                    p = os.path.abspath(str(it["path"]))
+                    referenced.add(p)
+                    if it.get("pinned") or it.get("stashed"):
+                        pinned_paths.add(p)
+    except Exception:
+        pass
+
+cache_entries = []
+for d in (image_dir, transform_dir):
+    if not os.path.isdir(d) or os.path.islink(d):
+        continue
+    for name in os.listdir(d):
+        full = os.path.abspath(os.path.join(d, name))
+        if os.path.islink(full):
+            try:
+                os.unlink(full)
+            except OSError:
+                pass
+            continue
+        if not os.path.isfile(full):
+            continue
+        try:
+            st = os.stat(full)
+        except OSError:
+            continue
+        if st.st_uid != uid:
+            continue
+        os.chmod(full, 0o600)
+        cache_entries.append((full, st.st_size, st.st_mtime))
+
+removed = []
+kept = []
+
+# 1. Remove any cache file not referenced by state.json.
+for full, size, mtime in cache_entries:
+    if full not in referenced:
+        try:
+            os.unlink(full)
+            removed.append(full)
+        except OSError:
+            kept.append((full, size, mtime))
+    else:
+        kept.append((full, size, mtime))
+
+# 2. Enforce aggregate byte and file-count budgets, evicting oldest unpinned first,
+#    then oldest overall if still over budget.
+total_bytes = sum(x[1] for x in kept)
+total_files = len(kept)
+
+if total_bytes > max_bytes or total_files > max_files:
+    kept.sort(key=lambda x: (1 if x[0] in pinned_paths else 0, x[2]))
+    remaining = []
+    for full, size, mtime in kept:
+        if total_bytes > max_bytes or total_files > max_files:
+            try:
+                os.unlink(full)
+                removed.append(full)
+                total_bytes -= size
+                total_files -= 1
+                continue
+            except OSError:
+                pass
+        remaining.append((full, size, mtime))
+    kept = remaining
+
+# 3. Prune evicted cache paths from state.json so state stays consistent.
+if removed and isinstance(state_obj, dict) and isinstance(items, list):
+    removed_set = set(removed)
+    new_items = [it for it in items if not (isinstance(it, dict) and it.get("path") and os.path.abspath(str(it["path"])) in removed_set)]
+    if len(new_items) != len(items):
+        state_obj["items"] = new_items
+        tmp = state_file + f".gc.{os.getpid()}"
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(state_obj, f, indent=2)
+            f.write("\n")
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, state_file)
+
+print(json.dumps({
+    "removed": removed,
+    "totalBytes": total_bytes,
+    "totalFiles": total_files
+}))
+PY
+}
+
 case "${1:-}" in
   caps) cmd_caps ;;
   ocr) cmd_ocr "${2:-}" ;;
@@ -136,8 +283,10 @@ case "${1:-}" in
   copy-file) cmd_copy_file "${2:-}" "${3:-}" ;;
   copy-uris) cmd_copy_uris "${2:-}" ;;
   stat-files) cmd_stat_files "${2:-}" ;;
+  save-state) cmd_save_state "${2:-}" ;;
+  gc) cmd_gc ;;
   *)
-    echo "usage: $0 {caps|ocr|optimize|qr-encode|qr-decode|copy-text|copy-file|copy-uris|stat-files}" >&2
+    echo "usage: $0 {caps|ocr|optimize|qr-encode|qr-decode|copy-text|copy-file|copy-uris|stat-files|save-state|gc}" >&2
     exit 2
     ;;
 esac
