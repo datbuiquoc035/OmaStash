@@ -146,30 +146,46 @@ print(json.dumps(out))
 '
 }
 
-cmd_save_state() {
+with_state_lock() {
+  require_private_dir "$STATE_DIR"
+  local lock_file="$STATE_DIR/.state.lock"
+  local rc=0
+  (
+    flock -x 9
+    "$@"
+  ) 9>"$lock_file" || rc=$?
+  chmod 0600 "$lock_file" 2>/dev/null || true
+  return "$rc"
+}
+
+_write_state_unlocked() {
   require_private_dir "$STATE_DIR"
   require_private_file "$STATE_FILE"
   local tmp_state
   tmp_state=$(mktemp --tmpdir="$STATE_DIR" state.XXXXXX.json)
   chmod 0600 "$tmp_state"
-  if ! read_payload "${1:-}" >"$tmp_state"; then
+  if ! cat >"$tmp_state"; then
     rm -f -- "$tmp_state"
-    exit 1
+    return 1
   fi
   chmod 0600 "$tmp_state"
   mv -f -- "$tmp_state" "$STATE_FILE"
 }
 
-cmd_gc() {
+_gc_unlocked() {
+  local strict="${1:-0}"
   ensure_private_state_tree
-  python3 - "$STATE_FILE" "$IMAGE_DIR" "$TRANSFORM_DIR" "$MAX_CACHE_BYTES" "$MAX_CACHE_FILES" <<'PY'
+  python3 - "$STATE_FILE" "$IMAGE_DIR" "$TRANSFORM_DIR" "$MAX_CACHE_BYTES" "$MAX_CACHE_FILES" "$strict" <<'PY'
 import json
 import os
 import sys
+import time
 
-state_file, image_dir, transform_dir, max_bytes_s, max_files_s = sys.argv[1:6]
+state_file, image_dir, transform_dir, max_bytes_s, max_files_s, strict_s = sys.argv[1:7]
 max_bytes = max(0, int(max_bytes_s))
 max_files = max(0, int(max_files_s))
+strict = strict_s == "1"
+now = time.time()
 uid = os.getuid()
 
 referenced = set()
@@ -220,8 +236,9 @@ removed = []
 kept = []
 
 # 1. Remove any cache file not referenced by state.json.
+#    In non-strict (startup) mode, spare files newer than 5s to avoid racing with in-flight captures.
 for full, size, mtime in cache_entries:
-    if full not in referenced:
+    if full not in referenced and (strict or (now - mtime) >= 5.0):
         try:
             os.unlink(full)
             removed.append(full)
@@ -273,6 +290,22 @@ print(json.dumps({
 PY
 }
 
+cmd_save_state() {
+  read_payload "${1:-}" | with_state_lock _write_state_unlocked
+}
+
+_save_and_gc_unlocked() {
+  _write_state_unlocked && _gc_unlocked 1
+}
+
+cmd_save_and_gc() {
+  read_payload "${1:-}" | with_state_lock _save_and_gc_unlocked
+}
+
+cmd_gc() {
+  with_state_lock _gc_unlocked 0
+}
+
 case "${1:-}" in
   caps) cmd_caps ;;
   ocr) cmd_ocr "${2:-}" ;;
@@ -284,9 +317,10 @@ case "${1:-}" in
   copy-uris) cmd_copy_uris "${2:-}" ;;
   stat-files) cmd_stat_files "${2:-}" ;;
   save-state) cmd_save_state "${2:-}" ;;
+  save-and-gc) cmd_save_and_gc "${2:-}" ;;
   gc) cmd_gc ;;
   *)
-    echo "usage: $0 {caps|ocr|optimize|qr-encode|qr-decode|copy-text|copy-file|copy-uris|stat-files|save-state|gc}" >&2
+    echo "usage: $0 {caps|ocr|optimize|qr-encode|qr-decode|copy-text|copy-file|copy-uris|stat-files|save-state|save-and-gc|gc}" >&2
     exit 2
     ;;
 esac

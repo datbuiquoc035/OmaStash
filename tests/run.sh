@@ -223,12 +223,43 @@ printf '%s\n' "$STATE_JSON_B64" | XDG_STATE_HOME="$SEC_STATE" "$ROOT_DIR/scripts
 [[ "$(stat -c '%a' "$REF_IMG")" == "600" ]] || fail "cached image not migrated to 600"
 pass "private 0700/0600 migration & save-state"
 
-# Orphan sweep & external user file preservation
+# Orphan sweep (older than 5s in startup gc) & external user file preservation
+touch -d '10 seconds ago' "$ORPHAN_IMG"
 GC_OUT=$(XDG_STATE_HOME="$SEC_STATE" "$ROOT_DIR/scripts/transform.sh" gc)
 [[ ! -e "$ORPHAN_IMG" ]] || fail "orphan image was not deleted by gc"
 [[ -f "$REF_IMG" && -f "$BIG_TRANS" ]] || fail "referenced cache files were deleted prematurely"
 [[ -f "$EXT_USER_FILE" ]] || fail "external user file must never be deleted by gc"
 pass "reference-aware orphan GC"
+
+# Atomic save-and-gc + concurrent lock serialization (no lost newly stashed item)
+NEW_IMG="$SEC_STATE/omastash/images/new-item.png"
+printf 'newimg' >"$NEW_IMG"
+chmod 0600 "$NEW_IMG"
+NEW_STATE_B64=$(node -e '
+  const payload = {
+    version: 1,
+    shelfEdge: "right",
+    items: [
+      { id: "1", kind: "image", path: process.argv[1], mime: "image/png", size: 7, pinned: true, stashed: true },
+      { id: "2", kind: "image", path: process.argv[2], mime: "image/webp", size: 30, pinned: false, stashed: false },
+      { id: "3", kind: "file", path: process.argv[3], mime: "image/png", size: 6, pinned: false, stashed: true },
+      { id: "4", kind: "image", path: process.argv[4], mime: "image/png", size: 6, pinned: true, stashed: true }
+    ]
+  };
+  process.stdout.write(Buffer.from(JSON.stringify(payload)).toString("base64"));
+' "$REF_IMG" "$BIG_TRANS" "$EXT_USER_FILE" "$NEW_IMG")
+
+XDG_STATE_HOME="$SEC_STATE" "$ROOT_DIR/scripts/transform.sh" gc >/dev/null &
+pid_gc=$!
+printf '%s\n' "$NEW_STATE_B64" | XDG_STATE_HOME="$SEC_STATE" "$ROOT_DIR/scripts/transform.sh" save-and-gc --b64 >/dev/null
+wait "$pid_gc"
+[[ -f "$NEW_IMG" ]] || fail "newly stashed image was lost during concurrent gc"
+node -e '
+  const fs = require("fs");
+  const st = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
+  if (!st.items.some(it => it.path === process.argv[2])) process.exit(1);
+' "$SEC_STATE/omastash/state.json" "$NEW_IMG" || fail "newly stashed item was lost from state.json"
+pass "save-and-gc + flock prevents concurrent data loss"
 
 # Aggregate byte budget enforcement (evicts unpinned BIG_TRANS, keeps pinned REF_IMG)
 GC_BUDGET_OUT=$(XDG_STATE_HOME="$SEC_STATE" OMASTASH_MAX_CACHE_BYTES=15 "$ROOT_DIR/scripts/transform.sh" gc)

@@ -47,6 +47,8 @@ Item {
     if (statusMessage) statusClearTimer.restart()
   }
 
+  property bool startupGcDone: false
+
   function saveState() {
     saveStateProc.enqueue(Store.serializeState(items, shelfEdge, historyLimit))
   }
@@ -57,7 +59,39 @@ Item {
     if (parsed.shelfEdge === "left" || parsed.shelfEdge === "right") {
       shelfEdge = parsed.shelfEdge
     }
-    if (!gcProc.running) gcProc.running = true
+    if (!saveStateProc.running && saveStateProc.queuedJson === "" && !gcProc.running) {
+      gcProc.running = true
+    } else if (!startupGcDone) {
+      startupGcDone = true
+      startWatchers()
+    }
+  }
+
+  function startWatchers() {
+    if (!initialSnapshotProc.running) initialSnapshotProc.running = true
+    if (!watchProc.running) watchProc.running = true
+  }
+
+  function applyGcResult(rawText) {
+    try {
+      var res = JSON.parse(rawText || "{}")
+      var removed = Array.isArray(res.removed) ? res.removed : []
+      if (removed.length > 0) {
+        var removedMap = ({})
+        for (var i = 0; i < removed.length; i++) removedMap[removed[i]] = true
+        var filtered = []
+        var changed = false
+        for (var j = 0; j < root.items.length; j++) {
+          var it = root.items[j]
+          if (it && it.path && removedMap[it.path]) {
+            changed = true
+            continue
+          }
+          filtered.push(it)
+        }
+        if (changed) root.items = filtered
+      }
+    } catch (e) {}
   }
 
   function findItem(id) {
@@ -321,8 +355,6 @@ Item {
 
   Component.onCompleted: {
     capsProc.running = true
-    initialSnapshotProc.running = true
-    watchProc.running = true
   }
 
   Timer {
@@ -346,13 +378,13 @@ Item {
     property string queuedJson: ""
     property string activeB64: ""
     stdinEnabled: true
-    command: [root.transformScript, "save-state", "--b64"]
+    command: [root.transformScript, "save-and-gc", "--b64"]
     function enqueue(rawJson) {
       queuedJson = rawJson
-      if (!running) flushNext()
+      if (!running && !gcProc.running) flushNext()
     }
     function flushNext() {
-      if (!queuedJson) return
+      if (!queuedJson || running || gcProc.running) return
       activeB64 = root.utf8ToBase64(queuedJson)
       queuedJson = ""
       running = true
@@ -361,12 +393,15 @@ Item {
       write(activeB64 + "\n")
       activeB64 = ""
     }
-    onExited: {
-      if (queuedJson) {
-        flushNext()
-      } else if (!gcProc.running) {
-        gcProc.running = true
+    stdout: StdioCollector {
+      waitForEnd: true
+      onStreamFinished: {
+        // Only apply GC pruning if no newer save was queued while save-and-gc ran.
+        if (!saveStateProc.queuedJson) root.applyGcResult(text)
       }
+    }
+    onExited: {
+      if (queuedJson) flushNext()
     }
   }
 
@@ -376,26 +411,15 @@ Item {
     stdout: StdioCollector {
       waitForEnd: true
       onStreamFinished: {
-        try {
-          var res = JSON.parse(text || "{}")
-          var removed = Array.isArray(res.removed) ? res.removed : []
-          if (removed.length > 0) {
-            var removedMap = ({})
-            for (var i = 0; i < removed.length; i++) removedMap[removed[i]] = true
-            var filtered = []
-            var changed = false
-            for (var j = 0; j < root.items.length; j++) {
-              var it = root.items[j]
-              if (it && it.path && removedMap[it.path]) {
-                changed = true
-                continue
-              }
-              filtered.push(it)
-            }
-            if (changed) root.items = filtered
-          }
-        } catch (e) {}
+        if (!saveStateProc.queuedJson) root.applyGcResult(text)
       }
+    }
+    onExited: {
+      if (!root.startupGcDone) {
+        root.startupGcDone = true
+        root.startWatchers()
+      }
+      if (saveStateProc.queuedJson) saveStateProc.flushNext()
     }
   }
 
