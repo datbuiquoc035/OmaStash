@@ -42,7 +42,7 @@ cmd_optimize() {
   local path="${1:-}"
   require_file "$path"
   command -v magick >/dev/null 2>&1 || { echo "imagemagick (magick) not installed" >&2; exit 1; }
-  require_private_dir "$TRANSFORM_DIR"
+  require_private_dir "$STAGING_DIR"
 
   local before_bytes stem hash out tmp_out after_bytes
   before_bytes=$(stat -c '%s' "$path")
@@ -51,8 +51,8 @@ cmd_optimize() {
   stem=$(printf '%s' "$stem" | tr -cd 'A-Za-z0-9._-')
   [[ -n "$stem" ]] || stem="image"
   hash=$(sha256sum "$path" | awk '{print substr($1, 1, 12)}')
-  out="$TRANSFORM_DIR/${stem}-clean-${hash}.webp"
-  tmp_out=$(mktemp --tmpdir="$TRANSFORM_DIR" opt.XXXXXX.webp)
+  out="$STAGING_DIR/opt-${stem}-clean-${hash}.webp"
+  tmp_out=$(mktemp --tmpdir="$STAGING_DIR" opt.XXXXXX.webp)
   chmod 0600 "$tmp_out"
 
   if ! timeout 30s magick "$path" -auto-orient -strip -quality 88 "$tmp_out"; then
@@ -80,13 +80,13 @@ read_payload() {
 
 cmd_qr_encode() {
   command -v qrencode >/dev/null 2>&1 || { echo "qrencode not installed" >&2; exit 1; }
-  require_private_dir "$TRANSFORM_DIR"
+  require_private_dir "$STAGING_DIR"
   local payload hash out tmp_out size
   payload=$(read_payload "${1:-}" | head -c 4096)
   [[ -n "$payload" ]] || { echo "empty QR payload" >&2; exit 1; }
   hash=$(printf '%s' "$payload" | sha256sum | awk '{print substr($1, 1, 12)}')
-  out="$TRANSFORM_DIR/qr-${hash}.png"
-  tmp_out=$(mktemp --tmpdir="$TRANSFORM_DIR" qr.XXXXXX.png)
+  out="$STAGING_DIR/qr-${hash}.png"
+  tmp_out=$(mktemp --tmpdir="$STAGING_DIR" qr.XXXXXX.png)
   chmod 0600 "$tmp_out"
 
   if ! printf '%s' "$payload" | timeout 15s qrencode -s 8 -m 2 -o "$tmp_out"; then
@@ -175,23 +175,34 @@ _write_state_unlocked() {
 _gc_unlocked() {
   local strict="${1:-0}"
   ensure_private_state_tree
-  python3 - "$STATE_FILE" "$IMAGE_DIR" "$TRANSFORM_DIR" "$MAX_CACHE_BYTES" "$MAX_CACHE_FILES" "$strict" <<'PY'
+  python3 - "$STATE_FILE" "$IMAGE_DIR" "$TRANSFORM_DIR" "$STAGING_DIR" "$MAX_CACHE_BYTES" "$MAX_CACHE_FILES" "$strict" <<'PY'
 import json
 import os
 import sys
 import time
 
-state_file, image_dir, transform_dir, max_bytes_s, max_files_s, strict_s = sys.argv[1:7]
+state_file, image_dir, transform_dir, staging_dir, max_bytes_s, max_files_s, strict_s = sys.argv[1:8]
 max_bytes = max(0, int(max_bytes_s))
 max_files = max(0, int(max_files_s))
 strict = strict_s == "1"
 now = time.time()
 uid = os.getuid()
+staging_abs = os.path.abspath(staging_dir)
+
+def staging_dest(staged_path):
+    name = os.path.basename(staged_path)
+    if name.startswith("img-"):
+        return os.path.abspath(os.path.join(image_dir, name[4:]))
+    if name.startswith("opt-"):
+        return os.path.abspath(os.path.join(transform_dir, name[4:]))
+    return os.path.abspath(os.path.join(transform_dir, name))
 
 referenced = set()
 pinned_paths = set()
+promoted = {}
 items = []
 state_obj = None
+state_dirty = False
 
 if os.path.isfile(state_file) and not os.path.islink(state_file):
     try:
@@ -201,13 +212,51 @@ if os.path.isfile(state_file) and not os.path.islink(state_file):
         if isinstance(raw_items, list):
             items = raw_items
             for it in items:
-                if isinstance(it, dict) and it.get("path"):
-                    p = os.path.abspath(str(it["path"]))
-                    referenced.add(p)
-                    if it.get("pinned") or it.get("stashed"):
-                        pinned_paths.add(p)
+                if not isinstance(it, dict) or not it.get("path"):
+                    continue
+                p = os.path.abspath(str(it["path"]))
+                if os.path.dirname(p) == staging_abs:
+                    dest = staging_dest(p)
+                    if os.path.isfile(p) and not os.path.islink(p) and os.stat(p).st_uid == uid:
+                        os.chmod(p, 0o600)
+                        os.replace(p, dest)
+                        promoted[p] = dest
+                        it["path"] = dest
+                        p = dest
+                        state_dirty = True
+                    elif os.path.isfile(dest) and not os.path.islink(dest) and os.stat(dest).st_uid == uid:
+                        promoted[p] = dest
+                        it["path"] = dest
+                        p = dest
+                        state_dirty = True
+                referenced.add(p)
+                if it.get("pinned") or it.get("stashed"):
+                    pinned_paths.add(p)
     except Exception:
         pass
+
+# Expire abandoned staging files older than 1 hour so crashes never leak disk space,
+# while never touching active/recent staged artifacts awaiting save-and-gc.
+if os.path.isdir(staging_abs) and not os.path.islink(staging_abs):
+    for name in os.listdir(staging_abs):
+        full = os.path.abspath(os.path.join(staging_abs, name))
+        if os.path.islink(full):
+            try:
+                os.unlink(full)
+            except OSError:
+                pass
+            continue
+        if not os.path.isfile(full):
+            continue
+        try:
+            st = os.stat(full)
+        except OSError:
+            continue
+        if st.st_uid == uid and (now - st.st_mtime) >= 3600.0:
+            try:
+                os.unlink(full)
+            except OSError:
+                pass
 
 cache_entries = []
 for d in (image_dir, transform_dir):
@@ -236,7 +285,7 @@ removed = []
 kept = []
 
 # 1. Remove any cache file not referenced by state.json.
-#    In non-strict (startup) mode, spare files newer than 5s to avoid racing with in-flight captures.
+#    In non-strict (startup) mode, spare files newer than 5s as extra defense-in-depth.
 for full, size, mtime in cache_entries:
     if full not in referenced and (strict or (now - mtime) >= 5.0):
         try:
@@ -268,12 +317,15 @@ if total_bytes > max_bytes or total_files > max_files:
         remaining.append((full, size, mtime))
     kept = remaining
 
-# 3. Prune evicted cache paths from state.json so state stays consistent.
-if removed and isinstance(state_obj, dict) and isinstance(items, list):
-    removed_set = set(removed)
-    new_items = [it for it in items if not (isinstance(it, dict) and it.get("path") and os.path.abspath(str(it["path"])) in removed_set)]
-    if len(new_items) != len(items):
-        state_obj["items"] = new_items
+# 3. Persist promoted or pruned cache paths back into state.json under the lock.
+if isinstance(state_obj, dict) and isinstance(items, list):
+    if removed:
+        removed_set = set(removed)
+        new_items = [it for it in items if not (isinstance(it, dict) and it.get("path") and os.path.abspath(str(it["path"])) in removed_set)]
+        if len(new_items) != len(items):
+            state_obj["items"] = new_items
+            state_dirty = True
+    if state_dirty:
         tmp = state_file + f".gc.{os.getpid()}"
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
         with os.fdopen(fd, "w", encoding="utf-8") as f:
@@ -283,6 +335,7 @@ if removed and isinstance(state_obj, dict) and isinstance(items, list):
         os.replace(tmp, state_file)
 
 print(json.dumps({
+    "promoted": promoted,
     "removed": removed,
     "totalBytes": total_bytes,
     "totalFiles": total_files

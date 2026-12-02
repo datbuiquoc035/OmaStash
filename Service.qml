@@ -72,24 +72,36 @@ Item {
     if (!watchProc.running) watchProc.running = true
   }
 
-  function applyGcResult(rawText) {
+  function applyGcResult(rawText, applyRemovals) {
     try {
       var res = JSON.parse(rawText || "{}")
-      var removed = Array.isArray(res.removed) ? res.removed : []
-      if (removed.length > 0) {
-        var removedMap = ({})
-        for (var i = 0; i < removed.length; i++) removedMap[removed[i]] = true
-        var filtered = []
-        var changed = false
-        for (var j = 0; j < root.items.length; j++) {
-          var it = root.items[j]
-          if (it && it.path && removedMap[it.path]) {
-            changed = true
-            continue
-          }
-          filtered.push(it)
+      var promoted = (res.promoted && typeof res.promoted === "object") ? res.promoted : ({})
+      var removed = (applyRemovals && Array.isArray(res.removed)) ? res.removed : []
+      var removedMap = ({})
+      for (var i = 0; i < removed.length; i++) removedMap[removed[i]] = true
+
+      var next = []
+      var changed = false
+      for (var j = 0; j < root.items.length; j++) {
+        var it = root.items[j]
+        if (!it) continue
+        var curPath = it.path
+        if (curPath && promoted[curPath]) {
+          it = Object.assign({}, it, { path: promoted[curPath] })
+          curPath = it.path
+          changed = true
         }
-        if (changed) root.items = filtered
+        if (curPath && removedMap[curPath]) {
+          changed = true
+          continue
+        }
+        next.push(it)
+      }
+      if (changed) {
+        root.items = next
+        if (saveStateProc.queuedJson) {
+          saveStateProc.queuedJson = Store.serializeState(root.items, root.shelfEdge, root.historyLimit)
+        }
       }
     } catch (e) {}
   }
@@ -396,8 +408,7 @@ Item {
     stdout: StdioCollector {
       waitForEnd: true
       onStreamFinished: {
-        // Only apply GC pruning if no newer save was queued while save-and-gc ran.
-        if (!saveStateProc.queuedJson) root.applyGcResult(text)
+        root.applyGcResult(text, !saveStateProc.queuedJson)
       }
     }
     onExited: {
@@ -411,7 +422,7 @@ Item {
     stdout: StdioCollector {
       waitForEnd: true
       onStreamFinished: {
-        if (!saveStateProc.queuedJson) root.applyGcResult(text)
+        root.applyGcResult(text, !saveStateProc.queuedJson)
       }
     }
     onExited: {

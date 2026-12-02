@@ -4,6 +4,7 @@
 STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/omastash"
 IMAGE_DIR="$STATE_DIR/images"
 TRANSFORM_DIR="$STATE_DIR/transforms"
+STAGING_DIR="$STATE_DIR/staging"
 STATE_FILE="$STATE_DIR/state.json"
 
 MAX_CACHE_BYTES="${OMASTASH_MAX_CACHE_BYTES:-104857600}"  # 100 MiB
@@ -67,13 +68,14 @@ ensure_private_state_tree() {
   require_private_dir "$STATE_DIR"
   require_private_dir "$IMAGE_DIR"
   require_private_dir "$TRANSFORM_DIR"
+  require_private_dir "$STAGING_DIR"
   require_private_file "$STATE_FILE"
 
-  # Migrate permissions on any pre-existing owned cache files.
+  # Migrate permissions on any pre-existing owned cache/staging files.
   local uid
   uid="$(id -u)"
   local dir f owner
-  for dir in "$IMAGE_DIR" "$TRANSFORM_DIR"; do
+  for dir in "$IMAGE_DIR" "$TRANSFORM_DIR" "$STAGING_DIR"; do
     while IFS= read -r -d '' f; do
       if [[ -L "$f" ]]; then
         rm -f -- "$f"

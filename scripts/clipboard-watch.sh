@@ -45,7 +45,7 @@ emit_image() {
   shift
   is_sensitive && exit 0
   read_bounded "$@" || exit 0
-  require_private_dir "$IMAGE_DIR"
+  require_private_dir "$STAGING_DIR"
 
   local ext="${mime#image/}"
   ext="${ext%%;*}"
@@ -56,7 +56,8 @@ emit_image() {
   local hash size dest
   hash=$(sha256sum "$tmp_file" | awk '{print $1}')
   size=$(stat -c '%s' "$tmp_file")
-  dest="$IMAGE_DIR/$hash.$ext"
+  # Stage outside live IMAGE_DIR until save-and-gc commits the reference under lock.
+  dest="$STAGING_DIR/img-$hash.$ext"
   if [[ -L "$dest" ]]; then
     rm -f -- "$dest"
   fi

@@ -161,7 +161,7 @@ if command -v qrencode >/dev/null 2>&1 && command -v zbarimg >/dev/null 2>&1; th
   QR_B64=$(printf '%s' "$QR_PAYLOAD" | base64 -w0)
   QR_JSON=$(printf '%s\n' "$QR_B64" | "$ROOT_DIR/scripts/transform.sh" qr-encode --b64)
   QR_PATH=$(jq -r '.path' <<<"$QR_JSON")
-  [[ -f "$QR_PATH" ]] || fail "QR PNG missing"
+  [[ -f "$QR_PATH" && "$QR_PATH" == "$XDG_STATE_HOME/omastash/staging/"* ]] || fail "QR PNG not staged in staging/: $QR_PATH"
   DECODED=$("$ROOT_DIR/scripts/transform.sh" qr-decode "$QR_PATH")
   [[ "$DECODED" == "$QR_PAYLOAD" ]] || fail "QR round-trip mismatch: got '$DECODED'"
   pass "transform.sh qr-encode + qr-decode round-trip"
@@ -174,7 +174,7 @@ if command -v magick >/dev/null 2>&1; then
     -set comment "SecretCameraGPS" "$SAMPLE_PNG"
   OPT_JSON=$("$ROOT_DIR/scripts/transform.sh" optimize "$SAMPLE_PNG")
   OPT_PATH=$(jq -r '.path' <<<"$OPT_JSON")
-  [[ -f "$OPT_PATH" && "$OPT_PATH" == *.webp ]] || fail "optimize did not create .webp"
+  [[ -f "$OPT_PATH" && "$OPT_PATH" == "$XDG_STATE_HOME/omastash/staging/"*.webp ]] || fail "optimize did not stage .webp in staging/: $OPT_PATH"
   if magick identify -verbose "$OPT_PATH" | grep -q "SecretCameraGPS"; then
     fail "optimize failed to strip metadata"
   fi
@@ -219,9 +219,37 @@ printf '%s\n' "$STATE_JSON_B64" | XDG_STATE_HOME="$SEC_STATE" "$ROOT_DIR/scripts
 [[ "$(stat -c '%a' "$SEC_STATE/omastash")" == "700" ]] || fail "state dir not migrated to 700"
 [[ "$(stat -c '%a' "$SEC_STATE/omastash/images")" == "700" ]] || fail "images dir not migrated to 700"
 [[ "$(stat -c '%a' "$SEC_STATE/omastash/transforms")" == "700" ]] || fail "transforms dir not migrated to 700"
+[[ "$(stat -c '%a' "$SEC_STATE/omastash/staging")" == "700" ]] || fail "staging dir not created as 700"
 [[ "$(stat -c '%a' "$SEC_STATE/omastash/state.json")" == "600" ]] || fail "state.json not 600"
 [[ "$(stat -c '%a' "$REF_IMG")" == "600" ]] || fail "cached image not migrated to 600"
 pass "private 0700/0600 migration & save-state"
+
+# Staged clipboard image survives strict save-and-gc of older state, then promotes on commit
+EMIT_JSON=$(printf 'fake-png-bytes-12345' | XDG_STATE_HOME="$SEC_STATE" "$ROOT_DIR/scripts/clipboard-watch.sh" emit-image image/png)
+STAGED_IMG=$(jq -r '.path' <<<"$EMIT_JSON")
+[[ -f "$STAGED_IMG" && "$STAGED_IMG" == "$SEC_STATE/omastash/staging/img-"*.png ]] || fail "emit-image did not stage outside images/: $STAGED_IMG"
+[[ "$(stat -c '%a' "$STAGED_IMG")" == "600" ]] || fail "staged image not 600"
+# Run strict save-and-gc WITHOUT the new image in state.json -> staged image must survive
+printf '%s\n' "$STATE_JSON_B64" | XDG_STATE_HOME="$SEC_STATE" "$ROOT_DIR/scripts/transform.sh" save-and-gc --b64 >/dev/null
+[[ -f "$STAGED_IMG" ]] || fail "strict save-and-gc deleted staged image before its reference was committed"
+# Now commit a state referencing STAGED_IMG -> promoted atomically into images/
+COMMIT_STAGED_B64=$(node -e '
+  const payload = {
+    version: 1,
+    shelfEdge: "right",
+    items: [
+      { id: "1", kind: "image", path: process.argv[1], mime: "image/png", size: 7, pinned: true, stashed: true },
+      { id: "2", kind: "image", path: process.argv[2], mime: "image/webp", size: 30, pinned: false, stashed: false },
+      { id: "3", kind: "file", path: process.argv[3], mime: "image/png", size: 6, pinned: false, stashed: true },
+      { id: "5", kind: "image", path: process.argv[4], mime: "image/png", size: 19, pinned: true, stashed: true }
+    ]
+  };
+  process.stdout.write(Buffer.from(JSON.stringify(payload)).toString("base64"));
+' "$REF_IMG" "$BIG_TRANS" "$EXT_USER_FILE" "$STAGED_IMG")
+PROMOTE_OUT=$(printf '%s\n' "$COMMIT_STAGED_B64" | XDG_STATE_HOME="$SEC_STATE" "$ROOT_DIR/scripts/transform.sh" save-and-gc --b64)
+PROMOTED_IMG=$(jq -r --arg k "$STAGED_IMG" '.promoted[$k] // ""' <<<"$PROMOTE_OUT")
+[[ ! -e "$STAGED_IMG" && -f "$PROMOTED_IMG" && "$PROMOTED_IMG" == "$SEC_STATE/omastash/images/"*.png ]] || fail "staged image not promoted to images/: $PROMOTE_OUT"
+pass "staged image survives strict gc and promotes atomically under lock"
 
 # Orphan sweep (older than 5s in startup gc) & external user file preservation
 touch -d '10 seconds ago' "$ORPHAN_IMG"
