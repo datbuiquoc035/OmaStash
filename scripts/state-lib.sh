@@ -114,7 +114,6 @@ protect_and_migrate_legacy_state_unlocked() {
   fi
 
   python3 - "$legacy_dir" "$STATE_DIR" "$STATE_FILE" <<'PY'
-import errno
 import json
 import os
 import shutil
@@ -124,32 +123,36 @@ legacy_dir, new_dir, new_state_file = [os.path.abspath(p) for p in sys.argv[1:4]
 legacy_state_file = os.path.join(legacy_dir, "state.json")
 uid = os.getuid()
 
-def move_private(src, dst):
+def copy_private_keep_source(src, dst):
+    if os.path.islink(dst):
+        os.unlink(dst)
+    # Recognize files already migrated to dst on a retry after interruption.
+    if not os.path.exists(src):
+        if os.path.isfile(dst) and not os.path.islink(dst) and os.stat(dst).st_uid == uid:
+            os.chmod(dst, 0o600)
+            return "already_at_dst"
+        return None
     if os.path.islink(src) or not os.path.isfile(src):
-        return False
+        return None
     if os.stat(src).st_uid != uid:
-        return False
+        return None
     os.chmod(src, 0o600)
     os.makedirs(os.path.dirname(dst), mode=0o700, exist_ok=True)
     os.chmod(os.path.dirname(dst), 0o700)
-    try:
-        os.replace(src, dst)
-    except OSError as exc:
-        if exc.errno != errno.EXDEV:
-            raise
+    if not os.path.isfile(dst):
         tmp = dst + f".mig.{os.getpid()}"
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
         with os.fdopen(fd, "wb") as out_f, open(src, "rb") as in_f:
             shutil.copyfileobj(in_f, out_f)
         os.chmod(tmp, 0o600)
         os.replace(tmp, dst)
-        os.unlink(src)
     os.chmod(dst, 0o600)
-    return True
+    return "copied"
 
 with open(legacy_state_file, "r", encoding="utf-8") as f:
     state_obj = json.load(f)
 
+sources_to_remove = []
 raw_items = state_obj if isinstance(state_obj, list) else (state_obj.get("items", []) if isinstance(state_obj, dict) else [])
 if isinstance(raw_items, list):
     for it in raw_items:
@@ -161,8 +164,11 @@ if isinstance(raw_items, list):
             if p.startswith(old_sub):
                 rel = p[len(legacy_dir) + 1:]
                 dst = os.path.join(new_dir, rel)
-                if move_private(p, dst):
+                status = copy_private_keep_source(p, dst)
+                if status is not None:
                     it["path"] = dst
+                    if status == "copied":
+                        sources_to_remove.append(p)
                 break
 
 tmp_state = new_state_file + f".mig.{os.getpid()}"
@@ -172,7 +178,17 @@ with os.fdopen(fd, "w", encoding="utf-8") as f:
     f.write("\n")
 os.chmod(tmp_state, 0o600)
 os.replace(tmp_state, new_state_file)
-os.unlink(legacy_state_file)
+
+# Only remove legacy files after the new state.json has been atomically committed.
+for src in sources_to_remove:
+    try:
+        os.unlink(src)
+    except OSError:
+        pass
+try:
+    os.unlink(legacy_state_file)
+except OSError:
+    pass
 PY
 }
 

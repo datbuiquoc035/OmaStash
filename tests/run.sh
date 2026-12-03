@@ -390,6 +390,32 @@ node -e '
   }
 ' "$LOAD_JSON" "$NEW_XDG/omastash/images/old.png" || fail "load-and-gc did not return migrated state/paths"
 grep -q 'Quickshell.env("XDG_STATE_HOME")' "$ROOT_DIR/Service.qml" || fail "Service.qml missing XDG_STATE_HOME resolution"
+
+# Retry recovery: if a legacy file was already copied/moved to dst before interruption,
+# retry still rewrites its path to dst and preserves it.
+RETRY_HOME="$TMP_DIR/retry_home"
+RETRY_OLD_DIR="$RETRY_HOME/.local/state/omastash"
+RETRY_NEW_XDG="$TMP_DIR/retry_xdg"
+mkdir -p "$RETRY_OLD_DIR/images" "$RETRY_NEW_XDG/omastash/images"
+RETRY_OLD_IMG="$RETRY_OLD_DIR/images/partial.png"
+RETRY_DST_IMG="$RETRY_NEW_XDG/omastash/images/partial.png"
+printf 'already-moved' >"$RETRY_DST_IMG"
+chmod 0644 "$RETRY_DST_IMG"
+node -e '
+  const fs = require("fs");
+  const st = {
+    version: 1,
+    shelfEdge: "right",
+    items: [{ id: "r1", kind: "image", path: process.argv[1], mime: "image/png", size: 13, pinned: true, stashed: true }]
+  };
+  fs.writeFileSync(process.argv[2], JSON.stringify(st, null, 2) + "\n", { mode: 0o644 });
+' "$RETRY_OLD_IMG" "$RETRY_OLD_DIR/state.json"
+RETRY_LOAD=$(HOME="$RETRY_HOME" XDG_STATE_HOME="$RETRY_NEW_XDG" "$ROOT_DIR/scripts/transform.sh" load-and-gc)
+[[ -f "$RETRY_DST_IMG" && "$(stat -c '%a' "$RETRY_DST_IMG")" == "600" ]] || fail "already-moved legacy image missing or wrong mode"
+node -e '
+  const res = JSON.parse(process.argv[1]);
+  if (res.state.items.length !== 1 || res.state.items[0].path !== process.argv[2]) process.exit(1);
+' "$RETRY_LOAD" "$RETRY_DST_IMG" || fail "retry migration did not recover already-moved path"
 pass "single XDG_STATE_HOME path + protect & migrate legacy state before load"
 
 # 4) Automatic capture budget preserves pinned & stashed entries
