@@ -40,12 +40,31 @@ read_bounded() {
   [[ -s "$tmp_file" ]]
 }
 
+_stage_image_unlocked() {
+  local tmp_src="$1"
+  local dest="$2"
+  local size="$3"
+  require_private_dir "$STAGING_DIR"
+  if [[ -L "$dest" ]]; then
+    rm -f -- "$dest"
+  fi
+  if ! reserve_cache_budget_unlocked "$size" "$dest"; then
+    return 1
+  fi
+  if [[ -e "$dest" ]]; then
+    require_private_file "$dest"
+    rm -f -- "$tmp_src"
+  else
+    mv -f -- "$tmp_src" "$dest"
+    chmod 0600 "$dest"
+  fi
+}
+
 emit_image() {
   local mime="$1"
   shift
   is_sensitive && exit 0
   read_bounded "$@" || exit 0
-  require_private_dir "$STAGING_DIR"
 
   local ext="${mime#image/}"
   ext="${ext%%;*}"
@@ -56,17 +75,12 @@ emit_image() {
   local hash size dest
   hash=$(sha256sum "$tmp_file" | awk '{print $1}')
   size=$(stat -c '%s' "$tmp_file")
-  # Stage outside live IMAGE_DIR until save-and-gc commits the reference under lock.
+  # Stage outside live IMAGE_DIR under lock after enforcing aggregate cache budget.
   dest="$STAGING_DIR/img-$hash.$ext"
-  if [[ -L "$dest" ]]; then
-    rm -f -- "$dest"
-  fi
-  if [[ -e "$dest" ]]; then
-    require_private_file "$dest"
+  if ! with_state_lock _stage_image_unlocked "$tmp_file" "$dest" "$size"; then
     rm -f -- "$tmp_file"
-  else
-    mv -f -- "$tmp_file" "$dest"
-    chmod 0600 "$dest"
+    tmp_file=""
+    exit 0
   fi
   tmp_file=""
 

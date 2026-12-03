@@ -18,7 +18,8 @@ Item {
   readonly property string pluginDir: String(Qt.resolvedUrl(".")).replace(/^file:\/\//, "").replace(/\/$/, "")
   readonly property string watchScript: pluginDir + "/scripts/clipboard-watch.sh"
   readonly property string transformScript: pluginDir + "/scripts/transform.sh"
-  readonly property string statePath: Quickshell.env("HOME") + "/.local/state/omastash/state.json"
+  readonly property string xdgStateHome: Quickshell.env("XDG_STATE_HOME")
+  readonly property string statePath: (xdgStateHome ? xdgStateHome : (Quickshell.env("HOME") + "/.local/state")) + "/omastash/state.json"
 
   property var items: []
   property bool shelfVisible: false
@@ -58,12 +59,6 @@ Item {
     items = parsed.items
     if (parsed.shelfEdge === "left" || parsed.shelfEdge === "right") {
       shelfEdge = parsed.shelfEdge
-    }
-    if (!saveStateProc.running && saveStateProc.queuedJson === "" && !gcProc.running) {
-      gcProc.running = true
-    } else if (!startupGcDone) {
-      startupGcDone = true
-      startWatchers()
     }
   }
 
@@ -367,22 +362,13 @@ Item {
 
   Component.onCompleted: {
     capsProc.running = true
+    gcProc.running = true
   }
 
   Timer {
     id: statusClearTimer
     interval: 4000
     onTriggered: root.statusMessage = ""
-  }
-
-  FileView {
-    id: stateFile
-    path: root.statePath
-    watchChanges: false
-    atomicWrites: true
-    printErrors: false
-    onLoaded: root.loadState(text())
-    onLoadFailed: root.loadState("{}")
   }
 
   Process {
@@ -418,17 +404,24 @@ Item {
 
   Process {
     id: gcProc
-    command: [root.transformScript, "gc"]
+    command: [root.transformScript, "load-and-gc"]
     stdout: StdioCollector {
       waitForEnd: true
       onStreamFinished: {
-        root.applyGcResult(text, !saveStateProc.queuedJson)
+        try {
+          var res = JSON.parse(text || "{}")
+          if (res.state !== undefined) {
+            root.loadState(JSON.stringify(res.state))
+          }
+          root.applyGcResult(text, !saveStateProc.queuedJson)
+        } catch (e) {}
       }
     }
-    onExited: {
+    onExited: function(code) {
       if (!root.startupGcDone) {
         root.startupGcDone = true
-        root.startWatchers()
+        if (code === 0) root.startWatchers()
+        else root.setStatus("Failed to load OmaStash state")
       }
       if (saveStateProc.queuedJson) saveStateProc.flushNext()
     }

@@ -309,4 +309,66 @@ if XDG_STATE_HOME="$SYM_STATE" "$ROOT_DIR/scripts/transform.sh" gc >/dev/null 2>
 fi
 pass "symlink state.json rejected"
 
+# 1) Promotion error on one item never drops references of later items, and corrupt state fails closed
+PROMO_ERR_STATE="$TMP_DIR/promo_err_state"
+mkdir -p "$PROMO_ERR_STATE/omastash/images" "$PROMO_ERR_STATE/omastash/staging"
+BAD_STAGED="$PROMO_ERR_STATE/omastash/staging/img-blocked.png"
+mkdir -p "$PROMO_ERR_STATE/omastash/images/blocked.png"  # directory at dest causes os.replace IsADirectoryError
+printf 'staged-bytes' >"$BAD_STAGED"
+LATER_REF="$PROMO_ERR_STATE/omastash/images/later-keep.png"
+printf 'keep-this-image' >"$LATER_REF"
+chmod 0600 "$BAD_STAGED" "$LATER_REF"
+PROMO_ERR_B64=$(node -e '
+  const payload = {
+    version: 1,
+    shelfEdge: "right",
+    items: [
+      { id: "p1", kind: "image", path: process.argv[1], mime: "image/png", size: 12, pinned: true, stashed: true },
+      { id: "p2", kind: "image", path: process.argv[2], mime: "image/png", size: 15, pinned: false, stashed: false }
+    ]
+  };
+  process.stdout.write(Buffer.from(JSON.stringify(payload)).toString("base64"));
+' "$BAD_STAGED" "$LATER_REF")
+printf '%s\n' "$PROMO_ERR_B64" | XDG_STATE_HOME="$PROMO_ERR_STATE" "$ROOT_DIR/scripts/transform.sh" save-and-gc --b64 >/dev/null
+[[ -f "$LATER_REF" ]] || fail "promotion error caused later referenced image to be deleted"
+rmdir "$PROMO_ERR_STATE/omastash/images/blocked.png"
+
+printf '{corrupt json' >"$PROMO_ERR_STATE/omastash/state.json"
+if XDG_STATE_HOME="$PROMO_ERR_STATE" "$ROOT_DIR/scripts/transform.sh" gc >/dev/null 2>&1; then
+  fail "corrupt state.json did not fail closed"
+fi
+[[ -f "$LATER_REF" ]] || fail "corrupt state.json gc deleted referenced image"
+pass "all references collected before gc & fail-closed on invalid state.json"
+
+# 2) Staging budget enforced BEFORE staging (both byte and file limits across images + transforms + staging)
+STG_BUDGET_STATE="$TMP_DIR/stg_budget_state"
+for i in 1 2 3; do
+  printf '1234567890-%d' "$i" | XDG_STATE_HOME="$STG_BUDGET_STATE" OMASTASH_MAX_CACHE_BYTES=26 OMASTASH_MAX_CACHE_FILES=2 \
+    "$ROOT_DIR/scripts/clipboard-watch.sh" emit-image image/png >/dev/null
+done
+STG_COUNT=$(find "$STG_BUDGET_STATE/omastash/staging" "$STG_BUDGET_STATE/omastash/images" "$STG_BUDGET_STATE/omastash/transforms" -type f | wc -l)
+STG_BYTES=$(find "$STG_BUDGET_STATE/omastash/staging" "$STG_BUDGET_STATE/omastash/images" "$STG_BUDGET_STATE/omastash/transforms" -type f -printf '%s\n' | awk '{s+=$1} END{print s+0}')
+[[ "$STG_COUNT" -le 2 && "$STG_BYTES" -le 26 ]] || fail "staging budget exceeded: files=$STG_COUNT bytes=$STG_BYTES"
+# Oversized single image (> MAX_CACHE_BYTES) is skipped without staging
+OVER_OUT=$(printf '012345678901234567890123456789' | XDG_STATE_HOME="$STG_BUDGET_STATE" OMASTASH_MAX_CACHE_BYTES=26 OMASTASH_MAX_CACHE_FILES=2 \
+  "$ROOT_DIR/scripts/clipboard-watch.sh" emit-image image/png)
+[[ -z "$OVER_OUT" ]] || fail "oversized image should not be staged"
+pass "staging enforces aggregate byte and file budget before staging"
+
+# 3) Single resolved XDG_STATE_HOME path + permission migration before loading state
+XDG_TEST="$TMP_DIR/xdg_custom"
+mkdir -p "$XDG_TEST/omastash"
+chmod 0755 "$XDG_TEST/omastash"
+printf '{"version":1,"shelfEdge":"left","items":[{"id":"x1","kind":"text","title":"custom","text":"custom","pinned":false,"stashed":false}]}\n' >"$XDG_TEST/omastash/state.json"
+chmod 0644 "$XDG_TEST/omastash/state.json"
+LOAD_JSON=$(XDG_STATE_HOME="$XDG_TEST" "$ROOT_DIR/scripts/transform.sh" load-and-gc)
+[[ "$(stat -c '%a' "$XDG_TEST/omastash")" == "700" ]] || fail "load-and-gc did not migrate custom XDG_STATE_HOME dir to 700"
+[[ "$(stat -c '%a' "$XDG_TEST/omastash/state.json")" == "600" ]] || fail "load-and-gc did not migrate state.json to 600 before loading"
+node -e '
+  const res = JSON.parse(process.argv[1]);
+  if (!res.state || res.state.shelfEdge !== "left" || res.state.items.length !== 1) process.exit(1);
+' "$LOAD_JSON" || fail "load-and-gc did not return migrated state"
+grep -q 'Quickshell.env("XDG_STATE_HOME")' "$ROOT_DIR/Service.qml" || fail "Service.qml missing XDG_STATE_HOME resolution"
+pass "single XDG_STATE_HOME path & migrate-before-load"
+
 echo "ALL TESTS PASSED."
