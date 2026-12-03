@@ -166,6 +166,7 @@ print(json.dumps(out))
 }
 
 _write_state_unlocked() {
+  protect_and_migrate_legacy_state_unlocked
   require_private_dir "$STATE_DIR"
   require_private_file "$STATE_FILE"
   local tmp_state
@@ -182,6 +183,7 @@ _write_state_unlocked() {
 _gc_unlocked() {
   local strict="${1:-0}"
   local emit_state="${2:-0}"
+  protect_and_migrate_legacy_state_unlocked
   ensure_private_state_tree
   python3 - "$STATE_FILE" "$IMAGE_DIR" "$TRANSFORM_DIR" "$STAGING_DIR" "$MAX_CACHE_BYTES" "$MAX_CACHE_FILES" "$STAGING_TTL_SECS" "$strict" "$emit_state" <<'PY'
 import json
@@ -323,25 +325,27 @@ for full, size, mtime in staging_entries:
     else:
         kept.append(("staging", full, size, mtime))
 
-# 2. Enforce aggregate byte and file-count budgets across images/ + transforms/ + staging/.
-#    Eviction priority: 0=older unreferenced staging, 1=unpinned cache, 2=fresh unreferenced staging, 3=pinned/stashed.
+# 2. Enforce aggregate byte and file-count budgets across images/ + transforms/ + staging/,
+#    never evicting pinned or stashed entries.
+#    Eviction priority: 0=older unreferenced staging, 1=unpinned cache, 2=fresh unreferenced staging.
 total_bytes = sum(x[2] for x in kept)
 total_files = len(kept)
 
 if total_bytes > max_bytes or total_files > max_files:
+    protected = [e for e in kept if e[1] in pinned_paths]
+    evictable = [e for e in kept if e[1] not in pinned_paths]
+
     def evict_key(entry):
         bucket, full, _, mtime = entry
         if bucket == "staging" and full not in referenced:
             prio = 0 if (now - mtime) >= 5.0 else 2
-        elif full in pinned_paths:
-            prio = 3
         else:
             prio = 1
         return (prio, mtime)
 
-    kept.sort(key=evict_key)
-    remaining = []
-    for entry in kept:
+    evictable.sort(key=evict_key)
+    remaining_evictable = []
+    for entry in evictable:
         bucket, full, size, mtime = entry
         if total_bytes > max_bytes or total_files > max_files:
             try:
@@ -352,8 +356,8 @@ if total_bytes > max_bytes or total_files > max_files:
                 continue
             except OSError:
                 pass
-        remaining.append(entry)
-    kept = remaining
+        remaining_evictable.append(entry)
+    kept = protected + remaining_evictable
 
 # 3. Persist promoted or pruned cache paths back into state.json under the lock.
 if isinstance(state_obj, dict) and isinstance(items, list):

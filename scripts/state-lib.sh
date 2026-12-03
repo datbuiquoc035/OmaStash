@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Shared state directory, permission, ownership, locking, and cache budget helpers for OmaStash.
+# Shared state directory, permission, ownership, locking, migration, and cache budget helpers for OmaStash.
 
 STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/omastash"
 IMAGE_DIR="$STATE_DIR/images"
@@ -61,22 +61,26 @@ require_private_file() {
   chmod 0600 "$path"
 }
 
-ensure_private_state_tree() {
-  local base_state="${XDG_STATE_HOME:-$HOME/.local/state}"
-  if [[ ! -d "$base_state" ]]; then
-    mkdir -p -m 0700 "$base_state"
-  fi
-  require_private_dir "$STATE_DIR"
-  require_private_dir "$IMAGE_DIR"
-  require_private_dir "$TRANSFORM_DIR"
-  require_private_dir "$STAGING_DIR"
-  require_private_file "$STATE_FILE"
-
-  # Migrate permissions on any pre-existing owned cache/staging files.
+_harden_existing_tree() {
+  local root_dir="$1"
   local uid
   uid="$(id -u)"
-  local dir f owner
-  for dir in "$IMAGE_DIR" "$TRANSFORM_DIR" "$STAGING_DIR"; do
+
+  [[ -e "$root_dir" ]] || return 0
+  require_private_dir "$root_dir"
+
+  local sub f owner
+  for sub in "$root_dir/images" "$root_dir/transforms" "$root_dir/staging"; do
+    [[ -e "$sub" ]] || continue
+    require_private_dir "$sub"
+  done
+  for f in "$root_dir/state.json" "$root_dir/.state.lock"; do
+    [[ -e "$f" ]] || continue
+    require_private_file "$f"
+  done
+
+  for sub in "$root_dir/images" "$root_dir/transforms" "$root_dir/staging"; do
+    [[ -d "$sub" && ! -L "$sub" ]] || continue
     while IFS= read -r -d '' f; do
       if [[ -L "$f" ]]; then
         rm -f -- "$f"
@@ -88,8 +92,101 @@ ensure_private_state_tree() {
           chmod 0600 "$f"
         fi
       fi
-    done < <(find "$dir" -maxdepth 1 -mindepth 1 -print0 2>/dev/null)
+    done < <(find "$sub" -maxdepth 1 -mindepth 1 -print0 2>/dev/null)
   done
+}
+
+protect_and_migrate_legacy_state_unlocked() {
+  [[ -n "${HOME:-}" ]] || return 0
+  local legacy_dir="$HOME/.local/state/omastash"
+  [[ -e "$legacy_dir" ]] || return 0
+
+  local same_dir
+  same_dir=$(python3 -c 'import os, sys; print("1" if os.path.abspath(sys.argv[1]) == os.path.abspath(sys.argv[2]) else "0")' "$legacy_dir" "$STATE_DIR")
+  [[ "$same_dir" == "0" ]] || return 0
+
+  # Always harden permissions on legacy clipboard data before switching paths.
+  _harden_existing_tree "$legacy_dir"
+
+  local legacy_state="$legacy_dir/state.json"
+  if [[ ! -f "$legacy_state" || -L "$legacy_state" || -e "$STATE_FILE" ]]; then
+    return 0
+  fi
+
+  python3 - "$legacy_dir" "$STATE_DIR" "$STATE_FILE" <<'PY'
+import errno
+import json
+import os
+import shutil
+import sys
+
+legacy_dir, new_dir, new_state_file = [os.path.abspath(p) for p in sys.argv[1:4]]
+legacy_state_file = os.path.join(legacy_dir, "state.json")
+uid = os.getuid()
+
+def move_private(src, dst):
+    if os.path.islink(src) or not os.path.isfile(src):
+        return False
+    if os.stat(src).st_uid != uid:
+        return False
+    os.chmod(src, 0o600)
+    os.makedirs(os.path.dirname(dst), mode=0o700, exist_ok=True)
+    os.chmod(os.path.dirname(dst), 0o700)
+    try:
+        os.replace(src, dst)
+    except OSError as exc:
+        if exc.errno != errno.EXDEV:
+            raise
+        tmp = dst + f".mig.{os.getpid()}"
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "wb") as out_f, open(src, "rb") as in_f:
+            shutil.copyfileobj(in_f, out_f)
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, dst)
+        os.unlink(src)
+    os.chmod(dst, 0o600)
+    return True
+
+with open(legacy_state_file, "r", encoding="utf-8") as f:
+    state_obj = json.load(f)
+
+raw_items = state_obj if isinstance(state_obj, list) else (state_obj.get("items", []) if isinstance(state_obj, dict) else [])
+if isinstance(raw_items, list):
+    for it in raw_items:
+        if not isinstance(it, dict) or not it.get("path"):
+            continue
+        p = os.path.abspath(str(it["path"]))
+        for sub in ("images", "transforms", "staging"):
+            old_sub = os.path.join(legacy_dir, sub) + os.sep
+            if p.startswith(old_sub):
+                rel = p[len(legacy_dir) + 1:]
+                dst = os.path.join(new_dir, rel)
+                if move_private(p, dst):
+                    it["path"] = dst
+                break
+
+tmp_state = new_state_file + f".mig.{os.getpid()}"
+fd = os.open(tmp_state, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+with os.fdopen(fd, "w", encoding="utf-8") as f:
+    json.dump(state_obj, f, indent=2)
+    f.write("\n")
+os.chmod(tmp_state, 0o600)
+os.replace(tmp_state, new_state_file)
+os.unlink(legacy_state_file)
+PY
+}
+
+ensure_private_state_tree() {
+  local base_state="${XDG_STATE_HOME:-$HOME/.local/state}"
+  if [[ ! -d "$base_state" ]]; then
+    mkdir -p -m 0700 "$base_state"
+  fi
+  require_private_dir "$STATE_DIR"
+  require_private_dir "$IMAGE_DIR"
+  require_private_dir "$TRANSFORM_DIR"
+  require_private_dir "$STAGING_DIR"
+  require_private_file "$STATE_FILE"
+  _harden_existing_tree "$STATE_DIR"
 }
 
 with_state_lock() {
@@ -109,10 +206,12 @@ with_state_lock() {
 }
 
 # Enforce aggregate byte and file-count budgets across images/, transforms/, and staging/
-# BEFORE staging a new artifact. Must be called under with_state_lock.
+# BEFORE staging a new artifact, preserving pinned and stashed entries.
+# Must be called under with_state_lock.
 reserve_cache_budget_unlocked() {
   local incoming_bytes="$1"
   local target_path="$2"
+  protect_and_migrate_legacy_state_unlocked
   ensure_private_state_tree
   python3 - "$STATE_FILE" "$IMAGE_DIR" "$TRANSFORM_DIR" "$STAGING_DIR" "$MAX_CACHE_BYTES" "$MAX_CACHE_FILES" "$incoming_bytes" "$target_path" <<'PY'
 import json
@@ -149,11 +248,13 @@ if os.path.exists(state_file):
                 if it.get("pinned") or it.get("stashed"):
                     pinned_paths.add(p)
 
-entries = []
+evictable = []
+protected_bytes = 0
+protected_files = 0
 existing_target_size = 0
 target_already_exists = False
 
-for bucket, d in (("staging", staging_dir), ("cache", image_dir), ("cache", transform_dir)):
+for d in (staging_dir, image_dir, transform_dir):
     if not os.path.isdir(d) or os.path.islink(d):
         continue
     for name in os.listdir(d):
@@ -176,25 +277,24 @@ for bucket, d in (("staging", staging_dir), ("cache", image_dir), ("cache", tran
             target_already_exists = True
             existing_target_size = st.st_size
             continue
-        # Priority: 0=unreferenced, 1=unpinned referenced, 2=pinned/stashed
-        if full not in referenced:
-            prio = 0
-        elif full in pinned_paths:
-            prio = 2
+        if full in pinned_paths:
+            protected_bytes += st.st_size
+            protected_files += 1
         else:
-            prio = 1
-        entries.append((prio, st.st_mtime, full, st.st_size))
+            # 0=unreferenced, 1=unpinned/unstashed history
+            prio = 0 if full not in referenced else 1
+            evictable.append((prio, st.st_mtime, full, st.st_size))
 
 delta_bytes = max(0, inc_bytes - existing_target_size) if target_already_exists else inc_bytes
 delta_files = 0 if target_already_exists else 1
 
-total_bytes = sum(x[3] for x in entries) + existing_target_size + delta_bytes
-total_files = len(entries) + (1 if target_already_exists else 0) + delta_files
+total_bytes = protected_bytes + sum(x[3] for x in evictable) + existing_target_size + delta_bytes
+total_files = protected_files + len(evictable) + (1 if target_already_exists else 0) + delta_files
 
 removed = []
 if total_bytes > max_bytes or total_files > max_files:
-    entries.sort(key=lambda x: (x[0], x[1]))
-    for prio, mtime, full, size in entries:
+    evictable.sort(key=lambda x: (x[0], x[1]))
+    for prio, mtime, full, size in evictable:
         if total_bytes <= max_bytes and total_files <= max_files:
             break
         try:
@@ -205,6 +305,7 @@ if total_bytes > max_bytes or total_files > max_files:
         except OSError:
             pass
 
+# Never evict pinned or stashed entries for an automatic capture.
 if total_bytes > max_bytes or total_files > max_files:
     sys.exit(3)
 
