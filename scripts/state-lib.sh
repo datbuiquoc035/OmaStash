@@ -105,6 +105,8 @@ protect_and_migrate_legacy_state_unlocked() {
   same_dir=$(python3 -c 'import os, sys; print("1" if os.path.abspath(sys.argv[1]) == os.path.abspath(sys.argv[2]) else "0")' "$legacy_dir" "$STATE_DIR")
   [[ "$same_dir" == "0" ]] || return 0
 
+  # Validate and anchor destination directories BEFORE touching or migrating legacy data.
+  ensure_private_state_tree
   # Always harden permissions on legacy clipboard data before switching paths.
   _harden_existing_tree "$legacy_dir"
 
@@ -114,81 +116,173 @@ protect_and_migrate_legacy_state_unlocked() {
   fi
 
   python3 - "$legacy_dir" "$STATE_DIR" "$STATE_FILE" <<'PY'
+import errno
 import json
 import os
 import shutil
+import stat
 import sys
 
 legacy_dir, new_dir, new_state_file = [os.path.abspath(p) for p in sys.argv[1:4]]
 legacy_state_file = os.path.join(legacy_dir, "state.json")
 uid = os.getuid()
+SUBDIRS = ("images", "transforms", "staging")
 
-def copy_private_keep_source(src, dst):
-    if os.path.islink(dst):
-        os.unlink(dst)
-    # Recognize files already migrated to dst on a retry after interruption.
-    if not os.path.exists(src):
-        if os.path.isfile(dst) and not os.path.islink(dst) and os.stat(dst).st_uid == uid:
-            os.chmod(dst, 0o600)
+def open_owned_dir(path, create=False):
+    if create and not os.path.exists(path):
+        os.makedirs(path, mode=0o700, exist_ok=True)
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        st = os.fstat(fd)
+        if st.st_uid != uid:
+            raise PermissionError(f"directory not owned by uid {uid}: {path}")
+        os.fchmod(fd, 0o700)
+        return fd
+    except Exception:
+        os.close(fd)
+        raise
+
+def has_file(dir_fd, name):
+    try:
+        st = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+        return stat.S_ISREG(st.st_mode) and st.st_uid == uid
+    except FileNotFoundError:
+        return False
+
+def copy_anchored_keep_source(src_dir_fd, dst_dir_fd, name):
+    try:
+        st_dst = os.stat(name, dir_fd=dst_dir_fd, follow_symlinks=False)
+        if stat.S_ISLNK(st_dst.st_mode):
+            os.unlink(name, dir_fd=dst_dir_fd)
+    except FileNotFoundError:
+        pass
+
+    try:
+        in_fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=src_dir_fd)
+    except FileNotFoundError:
+        if has_file(dst_dir_fd, name):
+            dst_fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=dst_dir_fd)
+            try:
+                os.fchmod(dst_fd, 0o600)
+            finally:
+                os.close(dst_fd)
             return "already_at_dst"
         return None
-    if os.path.islink(src) or not os.path.isfile(src):
-        return None
-    if os.stat(src).st_uid != uid:
-        return None
-    os.chmod(src, 0o600)
-    os.makedirs(os.path.dirname(dst), mode=0o700, exist_ok=True)
-    os.chmod(os.path.dirname(dst), 0o700)
-    if not os.path.isfile(dst):
-        tmp = dst + f".mig.{os.getpid()}"
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        with os.fdopen(fd, "wb") as out_f, open(src, "rb") as in_f:
-            shutil.copyfileobj(in_f, out_f)
-        os.chmod(tmp, 0o600)
-        os.replace(tmp, dst)
-    os.chmod(dst, 0o600)
-    return "copied"
 
-with open(legacy_state_file, "r", encoding="utf-8") as f:
-    state_obj = json.load(f)
-
-sources_to_remove = []
-raw_items = state_obj if isinstance(state_obj, list) else (state_obj.get("items", []) if isinstance(state_obj, dict) else [])
-if isinstance(raw_items, list):
-    for it in raw_items:
-        if not isinstance(it, dict) or not it.get("path"):
-            continue
-        p = os.path.abspath(str(it["path"]))
-        for sub in ("images", "transforms", "staging"):
-            old_sub = os.path.join(legacy_dir, sub) + os.sep
-            if p.startswith(old_sub):
-                rel = p[len(legacy_dir) + 1:]
-                dst = os.path.join(new_dir, rel)
-                status = copy_private_keep_source(p, dst)
-                if status is not None:
-                    it["path"] = dst
-                    if status == "copied":
-                        sources_to_remove.append(p)
-                break
-
-tmp_state = new_state_file + f".mig.{os.getpid()}"
-fd = os.open(tmp_state, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-with os.fdopen(fd, "w", encoding="utf-8") as f:
-    json.dump(state_obj, f, indent=2)
-    f.write("\n")
-os.chmod(tmp_state, 0o600)
-os.replace(tmp_state, new_state_file)
-
-# Only remove legacy files after the new state.json has been atomically committed.
-for src in sources_to_remove:
     try:
-        os.unlink(src)
+        st_src = os.fstat(in_fd)
+        if not stat.S_ISREG(st_src.st_mode) or st_src.st_uid != uid:
+            return None
+        os.fchmod(in_fd, 0o600)
+        if not has_file(dst_dir_fd, name):
+            tmp_name = f".{name}.mig.{os.getpid()}"
+            out_fd = os.open(tmp_name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=dst_dir_fd)
+            try:
+                with os.fdopen(out_fd, "wb") as out_f:
+                    while True:
+                        chunk = os.read(in_fd, 65536)
+                        if not chunk:
+                            break
+                        out_f.write(chunk)
+                    out_f.flush()
+                    os.fchmod(out_f.fileno(), 0o600)
+                os.replace(tmp_name, name, src_dir_fd=dst_dir_fd, dst_dir_fd=dst_dir_fd)
+            except Exception:
+                try:
+                    os.unlink(tmp_name, dir_fd=dst_dir_fd)
+                except OSError:
+                    pass
+                raise
+        dst_fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=dst_dir_fd)
+        try:
+            os.fchmod(dst_fd, 0o600)
+        finally:
+            os.close(dst_fd)
+        return "copied"
+    finally:
+        os.close(in_fd)
+
+legacy_root_fd = open_owned_dir(legacy_dir, create=False)
+new_root_fd = open_owned_dir(new_dir, create=True)
+src_sub_fds = {}
+dst_sub_fds = {}
+
+try:
+    for sub in SUBDIRS:
+        src_sub = os.path.join(legacy_dir, sub)
+        if os.path.exists(src_sub):
+            src_sub_fds[sub] = open_owned_dir(src_sub, create=False)
+        dst_sub_fds[sub] = open_owned_dir(os.path.join(new_dir, sub), create=True)
+
+    state_in_fd = os.open("state.json", os.O_RDONLY | os.O_NOFOLLOW, dir_fd=legacy_root_fd)
+    try:
+        st_state = os.fstat(state_in_fd)
+        if not stat.S_ISREG(st_state.st_mode) or st_state.st_uid != uid:
+            raise PermissionError("legacy state.json is not a user-owned regular file")
+        with os.fdopen(state_in_fd, "r", encoding="utf-8") as f:
+            state_obj = json.load(f)
+    except Exception:
+        raise
+
+    to_unlink = []
+    raw_items = state_obj if isinstance(state_obj, list) else (state_obj.get("items", []) if isinstance(state_obj, dict) else [])
+    if isinstance(raw_items, list):
+        for it in raw_items:
+            if not isinstance(it, dict) or not it.get("path"):
+                continue
+            p = os.path.abspath(str(it["path"]))
+            for sub in SUBDIRS:
+                old_prefix = os.path.join(legacy_dir, sub) + os.sep
+                if p.startswith(old_prefix):
+                    rel = p[len(old_prefix):]
+                    # Only accept single-segment filenames directly inside the anchored subdir.
+                    if not rel or "/" in rel or rel in (".", ".."):
+                        break
+                    src_fd = src_sub_fds.get(sub)
+                    dst_fd = dst_sub_fds[sub]
+                    dst = os.path.join(new_dir, sub, rel)
+                    if src_fd is None:
+                        if has_file(dst_fd, rel):
+                            it["path"] = dst
+                        break
+                    status = copy_anchored_keep_source(src_fd, dst_fd, rel)
+                    if status is not None:
+                        it["path"] = dst
+                        if status == "copied":
+                            to_unlink.append((src_fd, rel))
+                    break
+
+    tmp_state_name = f".state.json.mig.{os.getpid()}"
+    out_state_fd = os.open(tmp_state_name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=new_root_fd)
+    try:
+        with os.fdopen(out_state_fd, "w", encoding="utf-8") as f:
+            json.dump(state_obj, f, indent=2)
+            f.write("\n")
+            f.flush()
+            os.fchmod(f.fileno(), 0o600)
+        os.replace(tmp_state_name, "state.json", src_dir_fd=new_root_fd, dst_dir_fd=new_root_fd)
+    except Exception:
+        try:
+            os.unlink(tmp_state_name, dir_fd=new_root_fd)
+        except OSError:
+            pass
+        raise
+
+    # Only remove legacy files after the new state.json has been atomically committed.
+    for src_fd, rel in to_unlink:
+        try:
+            os.unlink(rel, dir_fd=src_fd)
+        except OSError:
+            pass
+    try:
+        os.unlink("state.json", dir_fd=legacy_root_fd)
     except OSError:
         pass
-try:
-    os.unlink(legacy_state_file)
-except OSError:
-    pass
+finally:
+    for fd in list(src_sub_fds.values()) + list(dst_sub_fds.values()):
+        os.close(fd)
+    os.close(legacy_root_fd)
+    os.close(new_root_fd)
 PY
 }
 

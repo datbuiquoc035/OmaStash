@@ -416,6 +416,25 @@ node -e '
   const res = JSON.parse(process.argv[1]);
   if (res.state.items.length !== 1 || res.state.items[0].path !== process.argv[2]) process.exit(1);
 ' "$RETRY_LOAD" "$RETRY_DST_IMG" || fail "retry migration did not recover already-moved path"
+
+# Linked destination subdirectory must be rejected before copying or chmodding outside state tree
+SYM_DST_HOME="$TMP_DIR/sym_dst_home"
+SYM_DST_OLD="$SYM_DST_HOME/.local/state/omastash"
+SYM_DST_NEW="$TMP_DIR/sym_dst_xdg"
+OUTSIDE_DIR="$TMP_DIR/outside_target"
+mkdir -p "$SYM_DST_OLD/images" "$SYM_DST_NEW/omastash" "$OUTSIDE_DIR"
+chmod 0755 "$OUTSIDE_DIR"
+printf 'secret-legacy' >"$SYM_DST_OLD/images/escape.png"
+node -e '
+  const fs = require("fs");
+  const st = { version: 1, shelfEdge: "right", items: [{ id: "s1", kind: "image", path: process.argv[1], mime: "image/png", size: 13, pinned: true, stashed: true }] };
+  fs.writeFileSync(process.argv[2], JSON.stringify(st, null, 2) + "\n", { mode: 0o600 });
+' "$SYM_DST_OLD/images/escape.png" "$SYM_DST_OLD/state.json"
+ln -s "$OUTSIDE_DIR" "$SYM_DST_NEW/omastash/images"
+if HOME="$SYM_DST_HOME" XDG_STATE_HOME="$SYM_DST_NEW" "$ROOT_DIR/scripts/transform.sh" load-and-gc >/dev/null 2>&1; then
+  fail "symlinked destination images directory was not rejected"
+fi
+[[ ! -e "$OUTSIDE_DIR/escape.png" && "$(stat -c '%a' "$OUTSIDE_DIR")" == "755" ]] || fail "migration escaped through symlinked destination dir"
 pass "single XDG_STATE_HOME path + protect & migrate legacy state before load"
 
 # 4) Automatic capture budget preserves pinned & stashed entries
